@@ -1,6 +1,7 @@
 import { Capacitor, CapacitorHttp } from "@capacitor/core"
 import { desktopRequest, isDesktopPlatform } from "./desktopBridge"
 import { normalizeNativeResponseData } from "./nativeResponse"
+import { MachineHttpError } from "./machine-request-error"
 import { streamURL } from "./opencode-events"
 import { authHeader, baseUrl, hasCredentials, isValidServerConfig, routingHeaders } from "./serverConfig"
 import type { AttachmentPart } from "./attachments"
@@ -23,6 +24,7 @@ import type {
   PermissionRequest,
   ServerConfig,
   Session,
+  SessionModeState,
   SessionStatus,
   TodoItem,
   VcsStatus
@@ -44,6 +46,15 @@ function withDirectory(path: string, directory?: string): string {
   if (!directory) return path
   const joiner = path.includes("?") ? "&" : "?"
   return `${path}${joiner}directory=${encodeURIComponent(directory)}`
+}
+
+/**
+ * A cold DeepSeek adapter installs and unpacks its bundled runtime before it answers, which can take
+ * minutes. Session-scoped reads that may start it need the same envelope as its model catalog and
+ * Session creation: the browser default 30s cut off a healthy adapter and surfaced as an ACP timeout.
+ */
+function longStartReadOptions(config: ServerConfig): RequestOptions {
+  return config.backend === "deepseek" ? { readTimeout: 300_000 } : {}
 }
 
 type RequestOptions = {
@@ -196,8 +207,8 @@ async function requestWithHeaders<T>(config: ServerConfig, path: string, options
     }
 
     if (response.status >= 400) {
-      if (response.status === 401) throw new Error(responseDetail(response.data) || unauthorizedDetail(config))
-      throw new Error(responseDetail(response.data) || `HTTP ${response.status}`)
+      if (response.status === 401) throw new MachineHttpError(responseDetail(response.data) || unauthorizedDetail(config), response.status)
+      throw new MachineHttpError(responseDetail(response.data) || `HTTP ${response.status}`, response.status)
     }
 
     const responseHeaders = normalizeHeaders(response.headers)
@@ -212,38 +223,49 @@ async function requestWithHeaders<T>(config: ServerConfig, path: string, options
     timedOut = true
     controller.abort()
   }, readTimeout)
-  let response: Response
+  const corsHint = hasCredentials(config)
+    ? " In a browser, Basic Auth also needs the bridge started with --cors for this origin."
+    : ""
+  const timeoutError = () =>
+    new Error(`Request to ${config.host}:${config.port} timed out after ${Math.ceil(readTimeout / 1000)}s.${corsHint}`)
+  // The deadline covers the whole exchange, body included. It used to end when the headers arrived,
+  // so a connection that stalled mid-body (sleep, lock screen, network change) left `response.json()`
+  // pending forever, and every later transcript refresh queued behind it: an open Session stopped
+  // updating until the user navigated away and back.
   try {
-    response = await fetch(target, {
-      method,
-      headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: controller.signal
-    })
-  } catch {
-    const corsHint = hasCredentials(config)
-      ? " In a browser, Basic Auth also needs the bridge started with --cors for this origin."
-      : ""
-    if (timedOut) {
-      throw new Error(`Request to ${config.host}:${config.port} timed out after ${Math.ceil(readTimeout / 1000)}s.${corsHint}`)
+    let response: Response
+    try {
+      response = await fetch(target, {
+        method,
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: controller.signal
+      })
+    } catch {
+      if (timedOut) throw timeoutError()
+      throw new Error(`Cannot reach ${config.host}:${config.port}.${corsHint}`)
     }
-    throw new Error(`Cannot reach ${config.host}:${config.port}.${corsHint}`)
+
+    if (!response.ok) {
+      let detail = response.status === 401 ? unauthorizedDetail(config) : `HTTP ${response.status}`
+      try {
+        const body = await response.text()
+        detail = responseDetail(body) ?? detail
+      } catch {}
+      throw new MachineHttpError(detail, response.status)
+    }
+
+    const responseHeaders = normalizeHeaders(Object.fromEntries(response.headers.entries()))
+    if (response.status === 204) return { data: true as T, headers: responseHeaders }
+    try {
+      return { data: (await response.json()) as T, headers: responseHeaders }
+    } catch (error) {
+      if (timedOut) throw timeoutError()
+      throw error
+    }
   } finally {
     globalThis.clearTimeout(timer)
   }
-
-  if (!response.ok) {
-    let detail = response.status === 401 ? unauthorizedDetail(config) : `HTTP ${response.status}`
-    try {
-      const body = await response.text()
-      detail = responseDetail(body) ?? detail
-    } catch {}
-    throw new Error(detail)
-  }
-
-  const responseHeaders = normalizeHeaders(Object.fromEntries(response.headers.entries()))
-  if (response.status === 204) return { data: true as T, headers: responseHeaders }
-  return { data: (await response.json()) as T, headers: responseHeaders }
 }
 
 async function request<T>(config: ServerConfig, path: string, options: RequestOptions = {}): Promise<T> {
@@ -276,6 +298,14 @@ function modelWireName(model?: ModelSelection) {
   return `${model.providerID}/${model.modelID}`
 }
 
+const sessionPageReads = new Map<string, ReturnType<typeof requestWithHeaders<Session[]>>>()
+function sessionPageReadKey(config: ServerConfig, path: string): string {
+  // Match the request's effective identity. This key stays in memory only until the read settles.
+  const authorization = hasCredentials(config) ? authHeader(config) : ""
+  const routing = routingHeaders(config, { preflight: !Capacitor.isNativePlatform() })
+  return JSON.stringify([baseUrl(config), config.agentId?.trim() ?? "", path, authorization, config.backend, routing])
+}
+
 export const api = {
   eventStream(config: ServerConfig) {
     const headers: Record<string, string> = { ...routingHeaders(config) }
@@ -297,7 +327,15 @@ export const api = {
 
   async listGlobalSessionPage(config: ServerConfig, cursor?: string): Promise<SessionPage> {
     const path = cursor ? `/experimental/session?cursor=${encodeURIComponent(cursor)}` : "/experimental/session"
-    const response = await requestWithHeaders<Session[]>(config, path)
+    // A machine's state change re-reads every harness: share a page read still in flight instead of queueing another.
+    const key = sessionPageReadKey(config, path)
+    let reading = sessionPageReads.get(key)
+    if (!reading) {
+      reading = requestWithHeaders<Session[]>(config, path)
+      sessionPageReads.set(key, reading)
+      void reading.finally(() => sessionPageReads.delete(key)).catch(() => {})
+    }
+    const response = await reading
     return {
       sessions: response.data,
       ...(response.headers["x-next-cursor"] ? { nextCursor: response.headers["x-next-cursor"] } : {})
@@ -334,7 +372,7 @@ export const api = {
 
   listCommands(config: ServerConfig, sessionID?: string) {
     const path = sessionID ? `/command?sessionID=${encodeURIComponent(sessionID)}` : "/command"
-    return request<CommandInfo[]>(config, path)
+    return request<CommandInfo[]>(config, path, longStartReadOptions(config))
   },
 
   async listAgents(config: ServerConfig, directory?: string) {
@@ -345,7 +383,7 @@ export const api = {
   async listModels(config: ServerConfig, directory?: string, sessionID?: string) {
     const path = withDirectory("/config/providers", directory)
     const sessionPath = sessionID ? `${path}${path.includes("?") ? "&" : "?"}sessionID=${encodeURIComponent(sessionID)}` : path
-    const response = await request<ConfigProvidersResponse>(config, sessionPath)
+    const response = await request<ConfigProvidersResponse>(config, sessionPath, longStartReadOptions(config))
     return response.providers.flatMap((provider) => {
       const defaultModel = response.default?.[provider.id]
       return Object.entries(provider.models).flatMap(([modelID, model]) => {
@@ -369,7 +407,12 @@ export const api = {
   },
 
   createSession(config: ServerConfig, title?: string, model?: ModelSelection, directory?: string) {
-    return request<Session>(config, withDirectory("/session", directory), { method: "POST", body: { title, model: toCreateSessionModel(model) } })
+    return request<Session>(config, withDirectory("/session", directory), {
+      method: "POST",
+      body: { title, model: toCreateSessionModel(model) },
+      // A fresh DeepSeek npx adapter can install and unpack its runtime during session creation.
+      ...longStartReadOptions(config)
+    })
   },
 
   async listNativeSessionLinks(config: ServerConfig, identity: NativeSessionIdentityPayload) {
@@ -400,13 +443,31 @@ export const api = {
     return request<boolean>(config, withDirectory(`/session/${id}`, directory), { method: "DELETE" })
   },
 
+  /**
+   * The Session's harness modes. Without `open` this never opens the Session on the bridge, so it is
+   * cheap enough for every refresh; `open` is for the user opening the mode picker.
+   */
+  loadSessionModes(config: ServerConfig, id: string, directory?: string, open = false) {
+    return request<SessionModeState>(config, withDirectory(`/session/${id}/mode${open ? "?load=1" : ""}`, directory), longStartReadOptions(config))
+  },
+
+  setSessionMode(config: ServerConfig, id: string, modeId: string, directory?: string) {
+    return request<SessionModeState>(config, withDirectory(`/session/${id}/mode`, directory), { method: "POST", body: { modeId } })
+  },
+
+  /** Withdraw one prompt the daemon still holds behind the running turn; the turn keeps running. */
+  cancelQueuedPrompt(config: ServerConfig, id: string, messageID: string, directory?: string) {
+    return request<{ removed: boolean }>(config, withDirectory(`/session/${id}/queue/${encodeURIComponent(messageID)}`, directory), { method: "DELETE" })
+  },
+
   async loadMessagePage(config: ServerConfig, sessionID: string, directory?: string, before?: string, limit = 100, refreshHistory = false): Promise<MessagePage> {
     const params = new URLSearchParams({ limit: String(Math.max(1, Math.min(500, Math.trunc(limit) || 100))) })
     if (before) params.set("before", before)
     if (refreshHistory) params.set("refresh", "1")
     const response = await requestWithHeaders<MessageEnvelope[]>(
       config,
-      withDirectory(`/session/${sessionID}/message?${params.toString()}`, directory)
+      withDirectory(`/session/${sessionID}/message?${params.toString()}`, directory),
+      longStartReadOptions(config)
     )
     return {
       messages: response.data,

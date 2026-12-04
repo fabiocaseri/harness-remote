@@ -1,4 +1,6 @@
-export type BackendKind = "opencode" | "omp" | "pi" | "claude" | "codex"
+export const BACKEND_KINDS = ["opencode", "opencode2", "omp", "pi", "claude", "codex", "copilot", "mimo", "deepseek", "antigravity"] as const
+
+export type BackendKind = (typeof BACKEND_KINDS)[number]
 
 export type ServerConfig = {
   backend: BackendKind
@@ -27,6 +29,30 @@ export type HarnessCapabilities = {
   sessionRename: boolean
   sessionDelete: boolean
   attachments: boolean
+  /** What happens to a prompt sent while a reply is already streaming: "steer" forwards it into the
+   * live turn (the agent reads it immediately), "queue" holds it behind the running turn. */
+  midTurnPrompt?: "steer" | "queue"
+  /** The harness's own ACP session modes can be listed and switched at /session/:id/mode. */
+  sessionModes?: boolean
+}
+
+/** One mode exactly as the harness advertised it (Claude Code "Accept edits", Codex "Full access"…). */
+export type SessionMode = {
+  id: string
+  name: string
+  description?: string
+  /** The mode removes the harness's approval prompts altogether; switching into it asks first. */
+  unrestricted?: boolean
+}
+
+/**
+ * `loaded: false` means the bridge has not opened the Session yet. Its modes may still be given: the
+ * harness's known modes and the one opening the Session would put it in.
+ */
+export type SessionModeState = {
+  loaded: boolean
+  currentModeId?: string
+  modes: SessionMode[]
 }
 
 export type HarnessCapabilityContract = {
@@ -118,6 +144,10 @@ export type ModelOption = ModelSelection & {
   tools?: boolean
   attachments?: boolean
   isDefault?: boolean
+  /** Catalog-advertised group ordering; lower values sort first when provided. */
+  sortPriority?: number
+  /** Exact harness-native model value for a variant, when the adapter provides one. */
+  variantValue?: string
   /** Pricing metadata is optional because not every harness advertises it. Costs follow the
    * provider catalog's token-pricing units. `isFree` is set only when the catalog explicitly says
    * so or all advertised token costs are exactly zero; Harness Remote never guesses from a model name. */
@@ -149,6 +179,11 @@ export type Session = {
     name?: string
     worktree: string
   } | null
+  /** Directory evidence from the machine that owns the session. */
+  projectDirectory?: {
+    kind: "git" | "directory" | "worktree" | "temporary" | "missing" | "unknown"
+    root?: string
+  }
   revert?: {
     messageID: string
     partID?: string
@@ -181,6 +216,11 @@ export type SessionStatus = {
   attempt?: number
   message?: string
   next?: number
+  /** Bridge: background tasks a `listening` Session is waiting on. */
+  background?: number
+  /** Bridge: epoch ms since which a `busy` Session has produced no updates. */
+  quietSince?: number
+  source?: string
 }
 
 export type ToolState = {
@@ -199,6 +239,8 @@ export type MessagePart = {
   type: string
   text?: string
   tool?: string
+  /** ACP's classification of a tool call (read, edit, execute, search, fetch, think, other). */
+  kind?: string
   callID?: string
   state?: ToolState
   hash?: string
@@ -221,6 +263,11 @@ export type MessageEnvelope = {
     /** Present when the turn ended in a provider or harness failure instead of a reply. OpenCode
      * nests the readable sentence under `data.message`, often as a JSON string of its own. */
     error?: { name?: string; message?: string; data?: { message?: string } }
+    /** The turn was stopped before it finished: a Stop, or a message sent while it was running. */
+    interrupted?: boolean
+    /** A user prompt the daemon holds behind the running turn. It is not a turn of the conversation
+     * until the flag clears, which is when the daemon hands it to the harness. */
+    queued?: boolean
   }
   parts: MessagePart[]
 }
