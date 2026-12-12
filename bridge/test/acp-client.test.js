@@ -1,11 +1,42 @@
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
 import test from "node:test"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { AcpClient } from "../src/acp-client.js"
+import { harnessProfile } from "../src/harness-profiles.js"
+
+test("every bundled ACP harness exposes user permission decisions", () => {
+  for (const id of ["omp", "pi", "claude", "copilot", "opencode2", "mimo", "codex", "deepseek", "antigravity"]) {
+    const profile = harnessProfile(id)
+    assert.equal(profile.permissionMode, "prompt", id)
+    assert.equal(profile.capabilities.permissions, true, id)
+  }
+})
+
+test("a missing native project directory reports the path instead of a misleading executable ENOENT", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "harness-acp-missing-project-"))
+  try {
+    const missing = path.join(root, "removed-project")
+    const client = new AcpClient({ command: process.execPath, args: [], cwd: missing })
+    await assert.rejects(client.start(), (error) => error.message.includes(missing) && /project directory does not exist/.test(error.message))
+    assert.equal(client.processID, undefined)
+    const file = path.join(root, "a-file")
+    await writeFile(file, "test")
+    const fileClient = new AcpClient({ command: process.execPath, args: [], cwd: file })
+    await assert.rejects(fileClient.start(), /project path is not a directory/)
+    assert.equal(fileClient.processID, undefined)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 class FakeChild extends EventEmitter {
   killed = false
   pid = 4242
+  exitCode = null
+  signalCode = null
   stdout = new EventEmitter()
   stderr = new EventEmitter()
   writes = []
@@ -35,9 +66,12 @@ class FakeChild extends EventEmitter {
     }
   }
 
-  kill() {
+  kill(signal = "SIGTERM") {
     this.killed = true
     this.stdin.writable = false
+    this.signalCode = signal
+    this.emit("exit", null, signal)
+    this.emit("close", null, signal)
     return true
   }
 }
@@ -80,6 +114,26 @@ test("initializes, authenticates, and lists ACP sessions", async () => {
   assert.equal(client.processID, undefined)
 })
 
+test("concurrent starts wait for the same completed initialization before sending Session RPCs", async () => {
+  let initialized
+  const sent = []
+  const client = new AcpClient({ spawnProcess: fakeSpawn((child, request) => {
+    sent.push(request.method)
+    if (request.method === "initialize") initialized = () => respondToHandshake(child, request)
+    else if (request.method === "authenticate") respondToHandshake(child, request)
+    else if (request.method === "session/list") child.respond({ jsonrpc: "2.0", id: request.id, result: { sessions: [] } })
+  }) })
+  try {
+    const starting = client.start()
+    const listing = client.listSessions()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(sent, ["initialize"])
+    initialized()
+    await Promise.all([starting, listing])
+    assert.deepEqual(sent, ["initialize", "authenticate", "session/list"])
+  } finally { await client.close() }
+})
+
 test("preserves ACP Session pagination and sends an opaque cursor unchanged", async () => {
   const listRequests = []
   const client = new AcpClient({
@@ -107,6 +161,26 @@ test("preserves ACP Session pagination and sends an opaque cursor unchanged", as
     sessions: [{ sessionId: "session-2" }]
   })
   assert.deepEqual(listRequests, [{}, { cursor: "opaque+/cursor==" }])
+  client.close()
+})
+
+test("merges provider-scoped environment overrides and preserves the native project cwd", async () => {
+  let spawnOptions
+  const client = new AcpClient({
+    environment: { HARNESS_TEST_MARKER: "provider" },
+    cwd: "/native/project",
+    spawnProcess: (command, args, options) => {
+      spawnOptions = options
+      return new FakeChild((child, request) => respondToHandshake(child, request))
+    }
+  })
+
+  await client.start()
+  assert.equal(spawnOptions.env.HARNESS_TEST_MARKER, "provider")
+  assert.equal(spawnOptions.cwd, "/native/project")
+  const inherited = Object.entries(process.env).find(([, value]) => value !== undefined)
+  assert.ok(inherited, "the test process must expose at least one environment variable")
+  assert.equal(spawnOptions.env[inherited[0]], inherited[1])
   client.close()
 })
 
@@ -140,6 +214,21 @@ test("accepts alternate or absent ACP authentication methods", async () => {
   })
   await unauthenticated.start()
   unauthenticated.close()
+})
+
+test("can skip authenticate when a provider advertises a non-implemented auth method", async () => {
+  let authenticateRequests = 0
+  const client = new AcpClient({
+    authenticate: false,
+    spawnProcess: fakeSpawn((child, request) => {
+      respondToHandshake(child, request, [{ id: "opencode-login" }])
+      if (request.method === "authenticate") authenticateRequests += 1
+    })
+  })
+
+  await client.start()
+  assert.equal(authenticateRequests, 0)
+  client.close()
 })
 
 test("prefers the profile's auth method over the first advertised one", async () => {
@@ -237,34 +326,83 @@ function permissionAskingChild() {
   })
 }
 
-test("grants tool permission once, so a tool call is not silently blocked", async () => {
-  // Verified against PI's ACP adapter: it asks before every tool call, and answering with an
-  // error meant it reported success while touching no file. allow_once is preferred over
-  // allow_always so the grant covers this call rather than persisting in the harness.
+test("holds permission requests until an explicit reply and maps once, always, and reject", async () => {
   const child = permissionAskingChild()
   const client = new AcpClient({ permissionMode: "allow", spawnProcess: () => child })
-  const granted = []
-  client.on("permission", (event) => granted.push(event.optionId))
+  const requests = []
+  client.on("permission-request", (request) => requests.push(request))
   await client.start()
 
   assert.deepEqual(await client.request("session/prompt", {}), { stopReason: "end_turn" })
-  const reply = child.writes.find((message) => message.id === 99)
-  assert.ok(reply, "a permission request must be answered")
-  assert.equal(reply.error, undefined, "answering with an error blocks the tool call")
-  assert.deepEqual(reply.result.outcome, { outcome: "selected", optionId: "once" })
-  assert.deepEqual(granted, ["once"])
-  client.close()
+  assert.deepEqual(requests, [{
+    id: 99,
+    params: {
+      sessionId: "session-1",
+      options: [
+        { optionId: "reject", kind: "reject_once", name: "Reject" },
+        { optionId: "always", kind: "allow_always", name: "Always allow" },
+        { optionId: "once", kind: "allow_once", name: "Allow once" }
+      ]
+    }
+  }])
+  assert.equal(child.writes.some((message) => message.id === 99), false, "no permission response is sent automatically")
+  assert.equal(client.replyPermission(99, "once"), true)
+  assert.deepEqual(child.writes.find((message) => message.id === 99).result.outcome, { outcome: "selected", optionId: "once" })
+  assert.throws(() => client.replyPermission(99, "always"), /no longer pending/, "each request can be answered once")
+
+  const nextChild = permissionAskingChild()
+  await client.close()
+  const second = new AcpClient({ spawnProcess: () => nextChild })
+  await second.start()
+  await second.request("session/prompt", {})
+  second.replyPermission(99, "always")
+  assert.deepEqual(nextChild.writes.find((message) => message.id === 99).result.outcome, { outcome: "selected", optionId: "always" })
+
+  const rejectChild = permissionAskingChild()
+  await second.close()
+  const third = new AcpClient({ spawnProcess: () => rejectChild })
+  await third.start()
+  await third.request("session/prompt", {})
+  third.replyPermission(99, "reject")
+  assert.deepEqual(rejectChild.writes.find((message) => message.id === 99).result.outcome, { outcome: "selected", optionId: "reject" })
+  await third.close()
 })
 
-test("cancels a permission request unless the harness profile allows tools", async () => {
+test("cancels a pending permission when its Session stops", async () => {
   const child = permissionAskingChild()
   const client = new AcpClient({ spawnProcess: () => child })
   await client.start()
+  try {
+    await client.request("session/prompt", {})
+    client.cancelPermissions("session-1")
+    assert.deepEqual(child.writes.find((message) => message.id === 99).result, { outcome: "cancelled" })
+    assert.throws(() => client.replyPermission(99, "once"), /no longer pending/)
+  } finally { await client.close() }
+})
 
-  assert.deepEqual(await client.request("session/prompt", {}), { stopReason: "end_turn" })
-  const reply = child.writes.find((message) => message.id === 99)
-  assert.deepEqual(reply.result.outcome, { outcome: "cancelled" }, "granting must be opt-in per harness")
-  client.close()
+test("a prompt remains alive while its ACP permission waits for a user decision", async () => {
+  let promptID
+  const child = new FakeChild((current, request) => {
+    respondToHandshake(current, request)
+    if (request.method === "session/prompt") {
+      promptID = request.id
+      current.respond({ jsonrpc: "2.0", id: 77, method: "session/request_permission", params: {
+        sessionId: "session-1", options: [{ optionId: "yes", kind: "allow_once" }]
+      } })
+    }
+    if (request.id === 77 && request.result) {
+      current.respond({ jsonrpc: "2.0", id: promptID, result: { stopReason: "end_turn" } })
+    }
+  })
+  const client = new AcpClient({ spawnProcess: () => child })
+  await client.start()
+  try {
+    const prompt = client.request("session/prompt", { sessionId: "session-1" }, 15)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.equal(child.writes.some((message) => message.id === 77), false)
+    assert.equal(client.replyPermission(77, "once"), true)
+    assert.deepEqual(await prompt, { stopReason: "end_turn" })
+  } finally { await client.close() }
 })
 
 test("still declines agent-initiated requests it does not implement", async () => {
@@ -286,6 +424,77 @@ test("still declines agent-initiated requests it does not implement", async () =
   assert.ok(reply, "the bridge must reply rather than let the agent wait")
   assert.equal(reply.error.code, -32601)
   client.close()
+})
+
+test("rejects malformed or unavailable permission replies and keeps requests pending", async () => {
+  const child = new FakeChild((current, request) => {
+    respondToHandshake(current, request)
+    if (request.method !== "session/prompt") return
+    current.respond({ jsonrpc: "2.0", id: 97, method: "session/request_permission", params: { options: [null, { optionId: "once", kind: "allow_once" }] } })
+    current.respond({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } })
+  })
+  const client = new AcpClient({ permissionMode: "allow", spawnProcess: () => child })
+  const protocolErrors = []
+  client.on("protocol-error", (error) => protocolErrors.push(error.message))
+  await client.start()
+  try {
+    assert.deepEqual(await client.request("session/prompt", {}), { stopReason: "end_turn" })
+    assert.equal(child.writes.some((message) => message.id === 97), false)
+    assert.throws(() => client.replyPermission(97, "sometimes"), /must be once, always, or reject/)
+    assert.throws(() => client.replyPermission(97, "always"), /does not offer always/)
+    assert.equal(client.replyPermission(97, "once"), true)
+    assert.throws(() => client.replyPermission(97, "once"), /no longer pending/)
+    assert.deepEqual(child.writes.find((message) => message.id === 97)?.result.outcome, { outcome: "selected", optionId: "once" })
+    assert.equal(protocolErrors.length, 0)
+  } finally { await client.close() }
+})
+
+test("clears pending permission requests on close and process exit", async () => {
+  const children = []
+  const client = new AcpClient({ spawnProcess: () => {
+    const child = permissionAskingChild()
+    children.push(child)
+    return child
+  } })
+  await client.start()
+  await client.request("session/prompt", {})
+  await client.close()
+  assert.throws(() => client.replyPermission(99, "once"), /no longer pending/)
+
+  const exiting = new AcpClient({ spawnProcess: () => {
+    const child = permissionAskingChild()
+    children.push(child)
+    return child
+  } })
+  await exiting.start()
+  await exiting.request("session/prompt", {})
+  children[1].emit("exit", 1, null)
+  assert.throws(() => exiting.replyPermission(99, "once"), /no longer pending/)
+})
+
+test("reports malformed and duplicate permission request ids without replacing the pending request", async () => {
+  const child = new FakeChild((current, request) => {
+    respondToHandshake(current, request)
+    if (request.method !== "session/prompt") return
+    const permission = { jsonrpc: "2.0", id: 96, method: "session/request_permission", params: { options: [{ optionId: "once", kind: "allow_once" }] } }
+    current.respond({ ...permission, id: null })
+    current.respond(permission)
+    current.respond({ ...permission, params: { options: [{ optionId: "other", kind: "allow_once" }] } })
+    current.respond({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } })
+  })
+  const client = new AcpClient({ spawnProcess: () => child })
+  const requests = []
+  const errors = []
+  client.on("permission-request", (event) => requests.push(event))
+  client.on("protocol-error", (error) => errors.push(error.message))
+  await client.start()
+  try {
+    await client.request("session/prompt", {})
+    assert.equal(requests.length, 1)
+    assert.equal(errors.length, 2)
+    assert.equal(client.replyPermission(96, "once"), true)
+    assert.deepEqual(child.writes.find((message) => message.id === 96).result.outcome, { outcome: "selected", optionId: "once" })
+  } finally { await client.close() }
 })
 
 test("reports why the adapter died instead of only its exit code", async () => {
@@ -315,4 +524,107 @@ test("rejects an in-flight request when ACP exits", async () => {
   const client = new AcpClient({ spawnProcess: () => child })
   await client.start()
   await assert.rejects(client.request("session/hang", {}), /ACP adapter exited \(1\)/)
+})
+
+test("waits for a closing child before restart and ignores its late error", async () => {
+  const children = []
+  const client = new AcpClient({
+    spawnProcess: () => {
+      const child = new FakeChild((current, request) => respondToHandshake(current, request))
+      children.push(child)
+      return child
+    }
+  })
+  await client.start()
+  const first = children[0]
+  const pendingRequest = client.request("session/hang", {})
+  first.kill = (signal) => {
+    first.killed = true
+    first.stdin.writable = false
+    first.signals = [...(first.signals || []), signal]
+    return true
+  }
+
+  const closing = client.close()
+  await assert.rejects(pendingRequest, /ACP adapter closed/, "close must reject pending RPCs before waiting for process exit")
+  const restarting = client.start()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(children.length, 1, "restart must wait until the previous process exits")
+  assert.deepEqual(first.signals, ["SIGTERM"])
+
+  first.emit("exit", null, "SIGTERM")
+  first.emit("close", null, "SIGTERM")
+  await Promise.all([closing, restarting])
+  assert.equal(children.length, 2)
+  first.emit("error", new Error("late old child error"))
+  assert.equal(client.processID, 4242, "an old process event must not clear the current child")
+  await client.close()
+})
+
+test("malformed adapter messages and throwing listeners are reported instead of crashing", async () => {
+  const client = new AcpClient({
+    spawnProcess: fakeSpawn((current, request) => {
+      respondToHandshake(current, request)
+      if (request.method === "session/list") {
+        // Bad traffic arrives ahead of the real reply, which must still be delivered.
+        current.stdout.emit("data", "null\n42\n[]\n")
+        current.respond({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "plan" } } })
+        current.respond({ jsonrpc: "2.0", id: request.id, result: { sessions: [] } })
+      }
+    })
+  })
+  const protocolErrors = []
+  client.on("protocol-error", (error) => protocolErrors.push(error.message))
+  client.on("notification", ({ params }) => params.update.entries.map(() => undefined))
+  try {
+    assert.deepEqual(await client.listSessions(), [])
+    assert.equal(protocolErrors.length, 4)
+    assert.deepEqual(protocolErrors.slice(0, 3), Array(3).fill("ACP adapter emitted a non-object JSON-RPC message"))
+    assert.match(protocolErrors[3], /^ACP adapter message handling failed: .*map/)
+  } finally { await client.close() }
+})
+
+
+test("Codex discovers native sessions without triggering interactive authentication", async () => {
+  const profile = harnessProfile("codex")
+  const sent = []
+  const client = new AcpClient({
+    authenticate: profile.authenticate,
+    preferredAuthMethod: profile.authMethod,
+    spawnProcess: fakeSpawn((child, request) => {
+      sent.push(request.method)
+      respondToHandshake(child, request, [{ id: "api-key" }, { id: "chat-gpt" }])
+      if (request.method === "session/list") child.respond({ jsonrpc: "2.0", id: request.id, result: { sessions: [{ sessionId: "desktop-session" }] } })
+    })
+  })
+  try {
+    assert.deepEqual(await client.listSessions(), [{ sessionId: "desktop-session" }])
+    assert.equal(sent.includes("authenticate"), false)
+  } finally { await client.close() }
+})
+
+test("an adapter whose stdin fails with EPIPE rejects the request without crashing the daemon", async () => {
+  // A configured harness whose CLI is not installed exits at once: writing the handshake to its
+  // stdin fails with EPIPE, and the stream also emits "error". Unhandled, that error crashed the
+  // whole bridge process (systemd then restarted it, and phones saw the machine go offline).
+  const client = new AcpClient({
+    spawnProcess: () => {
+      const child = new FakeChild(() => {})
+      const stdin = new EventEmitter()
+      stdin.writable = true
+      stdin.write = (_line, callback) => {
+        setImmediate(() => {
+          const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" })
+          callback?.(error)
+          stdin.emit("error", error)
+          child.emit("exit", 127, null)
+        })
+        return false
+      }
+      child.stdin = stdin
+      return child
+    }
+  })
+  await assert.rejects(client.start(), /EPIPE|exited/)
+  client.close()
 })

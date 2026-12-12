@@ -87,6 +87,10 @@
   font-size: 10px;
 }
 
+.hr-native-outcome-project {
+  display: none;
+}
+
 .hr-native-outcome-facts strong {
   color: inherit;
   font-weight: 650;
@@ -131,18 +135,80 @@
   margin: 0;
 }
 
-@media (max-width: 620px) {
-  .hr-native-outcome-toggle {
-    grid-template-columns: minmax(0, 1fr) auto;
+/* Chip in the conversation toolbar. The detail opens under the chip itself: anchored to the toolbar
+   it sat against the toolbar's right edge, away from what was clicked. */
+.hr-native-outcome.compact {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(420px, 45%);
+  margin: 0 0 0 auto;
+  border-radius: 999px;
+  overflow: visible;
+}
+
+.hr-native-outcome.compact .hr-native-outcome-toggle {
+  min-height: 28px;
+  display: flex;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: inherit;
+}
+
+.hr-native-outcome.compact .hr-native-outcome-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hr-native-outcome.compact .hr-native-outcome-summary {
+  font-size: 10.5px;
+}
+
+.hr-native-outcome.compact .hr-native-outcome-body {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 6px);
+  /* Right edges aligned: the panel grows leftwards from the chip, so it stays inside the pane. */
+  right: 0;
+  width: min(520px, calc(100vw - 32px));
+  max-height: min(420px, 60vh);
+  overflow: auto;
+  border: 1px solid var(--td3-border, rgba(127, 127, 127, 0.24));
+  border-radius: 12px;
+  background: var(--td3-panel-2, var(--tdw-panel, #1b1d22));
+  box-shadow: var(--td3-shadow-panel, 0 16px 38px rgba(0, 0, 0, 0.2));
+}
+
+/* Its own row on a narrow window: one summary line that expands on demand, so the transcript keeps
+   the height. The project name moves into the expanded detail, and the detail scrolls inside a
+   bounded height instead of pushing the conversation off screen. */
+@media (max-width: 780px) {
+  .hr-native-outcome:not(.compact) {
+    margin: 6px 10px;
+    border-radius: 10px;
   }
 
-  .hr-native-outcome-summary {
-    grid-column: 1 / -1;
-    grid-row: 2;
+  .hr-native-outcome:not(.compact) .hr-native-outcome-toggle {
+    min-height: 34px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: 5px 10px;
   }
 
-  .hr-native-outcome-toggle::after {
-    grid-column: 2;
-    grid-row: 1;
+  .hr-native-outcome:not(.compact) .hr-native-outcome-title small {
+    display: none;
+  }
+
+  .hr-native-outcome:not(.compact) .hr-native-outcome-facts > .hr-native-outcome-project {
+    display: inline;
+  }
+
+  .hr-native-outcome:not(.compact) .hr-native-outcome-body {
+    max-height: min(320px, 40vh);
+    overflow: auto;
   }
 }

@@ -37,6 +37,7 @@ function messageParts(content, messageID) {
  * back, with no way to tell a failure from a missing message.
  */
 function messageError(message) {
+  if (message?.role === "assistant" && message.stopReason === "aborted") return undefined
   const detail = typeof message?.errorMessage === "string" ? message.errorMessage.trim() : ""
   if (!detail) return undefined
   return { name: "HarnessTurnError", message: detail }
@@ -50,7 +51,9 @@ function messageEnvelope(record, sessionID) {
   if (typeof messageID !== "string") return undefined
   const parts = messageParts(record.message?.content, messageID)
   const error = messageError(record.message)
-  if (parts.length === 0 && !error) return undefined
+  // A Stop is journalled as an aborted reply: not an error, but the turn did not finish.
+  const interrupted = role === "assistant" && record.message?.stopReason === "aborted"
+  if (parts.length === 0 && !error && !interrupted) return undefined
   const created = Date.parse(record.timestamp ?? "")
   return {
     info: {
@@ -58,7 +61,8 @@ function messageEnvelope(record, sessionID) {
       role,
       sessionID,
       time: { created: Number.isFinite(created) ? created : Date.now() },
-      ...(error ? { error } : {})
+      ...(error ? { error } : {}),
+      ...(interrupted ? { interrupted: true } : {})
     },
     parts
   }
@@ -193,19 +197,26 @@ async function readPiPage(file, sessionID, { limit = 100, before } = {}) {
 
 export function createPiHistoryLoader(sessionRoot = defaultSessionRoot()) {
   const sessionFiles = new Map()
+  let indexRead
+  let indexedAt = 0
 
   async function locateSession(sessionID) {
     const known = sessionFiles.get(sessionID)
     if (known) return known
     if (!/^[A-Za-z0-9._-]+$/.test(sessionID)) return undefined
     try {
-      const suffix = `_${sessionID}.jsonl`
-      const entries = await readdir(sessionRoot, { recursive: true, withFileTypes: true })
-      const entry = entries.find((candidate) => candidate.isFile() && candidate.name.endsWith(suffix))
-      if (!entry) return undefined
-      const file = path.join(entry.parentPath ?? entry.path, entry.name)
-      sessionFiles.set(sessionID, file)
-      return file
+      if (!indexRead && Date.now() - indexedAt >= 1_000) {
+        indexRead = readdir(sessionRoot, { recursive: true, withFileTypes: true }).then((entries) => {
+          for (const entry of entries) {
+            if (!entry.isFile()) continue
+            const id = /_(.+)\.jsonl$/.exec(entry.name)?.[1]
+            if (id) sessionFiles.set(id, path.join(entry.parentPath ?? entry.path, entry.name))
+          }
+          indexedAt = Date.now()
+        }).finally(() => { indexRead = undefined })
+      }
+      await indexRead
+      return sessionFiles.get(sessionID)
     } catch (error) {
       if (error?.code === "ENOENT") return undefined
       throw error
@@ -238,6 +249,23 @@ export function createPiHistoryLoader(sessionRoot = defaultSessionRoot()) {
     const file = await locateSession(sessionID)
     if (!file) return { messages: [], before: null, hasMore: false }
     return readPiPage(file, sessionID, options)
+  }
+
+  loadPiHistory.activityAt = async (sessionID) => {
+    const file = await locateSession(sessionID)
+    if (!file) return undefined
+    const handle = await open(file, "r")
+    try {
+      const { size } = await handle.stat()
+      for await (const { line } of scanLinesBackward(handle, { from: size, minOffset: size - 256 * 1024 })) {
+        const record = parseRecordBuffer(line)
+        if (record?.type !== "message" || !["user", "assistant", "toolResult"].includes(record.message?.role)) continue
+        const timestamp = Date.parse(record.timestamp ?? "")
+        if (Number.isFinite(timestamp) && timestamp > 0) return timestamp
+      }
+    } finally {
+      await handle.close()
+    }
   }
 
   // PI's JSONL journal remains the source of truth for transcript reads even after ACP takes

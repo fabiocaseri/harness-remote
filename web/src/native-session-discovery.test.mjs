@@ -4,9 +4,42 @@ import {
   discoverAgentNativeSessions,
   discoverMachineNativeSessions,
   NativeSessionDiscoveryTimeoutError,
+  nativeSessionDiscoveryErrorMessage,
+  nativeSessionLaunchFailure,
   nativeSessionConfig,
+  nativeSessionDiscoverySignature,
+  selectReadyNativeSessionSources,
   nativeSessionSurfaceTarget
 } from './native-session-discovery.ts'
+
+const onlineMachine = { machine: { id: 'reachable' }, state: 'online' }
+const probingMachine = { machine: { id: 'unreachable' }, state: 'loading' }
+const earlyDiscovery = selectReadyNativeSessionSources([onlineMachine, probingMachine])
+assert.equal(earlyDiscovery.ready, true, 'one settled machine must let native Session discovery proceed')
+assert.deepEqual(earlyDiscovery.sources, [onlineMachine], 'discovery must include the online machine without waiting for its loading sibling')
+
+const completedDiscovery = selectReadyNativeSessionSources([
+  onlineMachine,
+  { ...probingMachine, state: 'offline' }
+])
+assert.deepEqual(completedDiscovery.sources.map(({ machine }) => machine.id), ['reachable', 'unreachable'], 'a later-settled machine joins the next discovery pass')
+assert.equal(selectReadyNativeSessionSources([probingMachine]).ready, false, 'discovery still waits when every configured machine is probing')
+
+const harnessSource = {
+  machine: { id: 'local' }, state: 'online',
+  snapshot: { machine: { id: 'machine-1' }, agents: [
+    { id: 'pi', backend: 'pi', transport: 'acp', state: 'available', processID: 1 },
+    { id: 'copilot', backend: 'copilot', transport: 'acp', state: 'configured' },
+    { id: 'deepseek', backend: 'deepseek', transport: 'acp', state: 'starting' }
+  ] }
+}
+const stableSignature = nativeSessionDiscoverySignature([harnessSource])
+assert.equal(nativeSessionDiscoverySignature([{ ...harnessSource, snapshot: { ...harnessSource.snapshot,
+  agents: harnessSource.snapshot.agents.map((agent) => ({ ...agent, state: 'unavailable', processID: 99 }))
+} }]), stableSignature, 'one adapter lifecycle change must not cancel PI or Copilot discovery')
+assert.notEqual(nativeSessionDiscoverySignature([{ ...harnessSource, snapshot: { ...harnessSource.snapshot,
+  agents: harnessSource.snapshot.agents.filter((agent) => agent.id !== 'copilot')
+} }]), stableSignature, 'a removed harness must refresh the federated Session catalog')
 
 const base = {
   backend: 'opencode',
@@ -222,11 +255,14 @@ assert.deepEqual(page.records[0].status, { type: "idle" })
 assert.equal(page.nextCursor, "tail")
 
 const nonPaginatedAgents = [
-  { id: "opencode", label: "OpenCode", backend: "opencode", transport: "http" },
+  { id: "opencode", label: "OpenCode Legacy", backend: "opencode", transport: "http" },
+  { id: "opencode2", label: "OpenCode 2", backend: "opencode2", transport: "acp" },
   { id: "omp", label: "Oh My Pi", backend: "omp", transport: "acp" },
   { id: "pi", label: "PI", backend: "pi", transport: "acp" },
   { id: "claude", label: "Claude Code", backend: "claude", transport: "acp" },
-  { id: "codex", label: "Codex", backend: "codex", transport: "acp" }
+  { id: "codex", label: "Codex", backend: "codex", transport: "acp" },
+  { id: "copilot", label: "GitHub Copilot CLI", backend: "copilot", transport: "acp" },
+  { id: "mimo", label: "MiMo Code", backend: "mimo", transport: "acp" }
 ].map((agent) => ({
   ...agent,
   managed: true,
@@ -337,3 +373,27 @@ const records = await discoverMachineNativeSessions(base, [
 assert.deepEqual(records.map((record) => record.key), ['codex:codex-session', 'pi:pi-session'])
 
 console.log('native session discovery tests passed')
+
+// A harness the daemon cannot launch shows its error in the rail instead of "Retrying…" for ever.
+// On Windows, MiMo found only as an npm `.cmd` shim answered every Session read with this 400.
+assert.equal(nativeSessionLaunchFailure(new Error('spawn mimo ENOENT')), 'spawn mimo ENOENT')
+assert.equal(nativeSessionLaunchFailure(new Error('spawn C:\tools\dsh.exe EACCES')), 'spawn C:\tools\dsh.exe EACCES')
+assert.equal(
+  nativeSessionLaunchFailure(new Error("ACP adapter exited (127): sh: 1: pi-acp: not found")),
+  "ACP adapter exited (127): sh: 1: pi-acp: not found"
+)
+assert.ok(nativeSessionLaunchFailure(new Error("'mimo' is not recognized as an internal or external command")))
+// A slow or temporarily failing adapter may still answer, so those keep retrying.
+assert.equal(nativeSessionLaunchFailure(new NativeSessionDiscoveryTimeoutError('pi', 8000)), null)
+assert.equal(nativeSessionLaunchFailure(new Error('ACP adapter startup timed out during initialize')), null)
+assert.equal(nativeSessionLaunchFailure(new Error('ACP adapter exited (1): model provider rejected the key')), null)
+assert.equal(nativeSessionLaunchFailure(new Error('ENOENT: no such file or directory, open session.json')), null)
+assert.equal(nativeSessionLaunchFailure(undefined), null)
+
+// Windows localizes cmd's "not recognized" text (Italian below) and a batch shim exits with 1, so
+// this is not a known launch failure; it is still kept, to show once the quick retries are spent.
+const localized = new Error('ACP adapter exited (1): "mimo-missing" non è riconosciuto come comando interno o esterno')
+assert.equal(nativeSessionLaunchFailure(localized), null)
+assert.equal(nativeSessionDiscoveryErrorMessage(localized), localized.message)
+assert.equal(nativeSessionDiscoveryErrorMessage(new NativeSessionDiscoveryTimeoutError('mimo', 8000)), null, 'a cold adapter is never reported as failed')
+assert.equal(nativeSessionDiscoveryErrorMessage(new Error('  ')), null)
