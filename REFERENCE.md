@@ -17,11 +17,13 @@ each harness.
 
 | Harness | Status | How it connects |
 |---|---|---|
-| [OpenCode](https://github.com/sst/opencode) | supported | directly to the OpenCode HTTP server |
+| [OpenCode 2](https://opencode.ai/v2/docs/) | integration validation in progress | native ACP through the `opencode2` bridge backend |
+| [OpenCode Legacy (v1)](https://opencode.ai/docs/) | supported | directly to the OpenCode v1 HTTP server |
 | [Oh My Pi (OMP)](https://omp.sh/) | supported | through the local bridge included in this repository |
 | [PI](https://pi.dev/) | supported | through the local ACP bridge and the [`@automatalabs/pi-acp`](https://www.npmjs.com/package/@automatalabs/pi-acp) adapter |
 | [Claude Code](https://code.claude.com/) | supported | through the local ACP bridge and the [`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) adapter |
 | [Codex CLI](https://github.com/openai/codex) | supported | through the local ACP bridge and the [`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) adapter |
+| [Google Antigravity CLI](https://antigravity.google/docs/cli/acp/) | integration validation in progress | native ACP through the `antigravity` bridge backend (`agy acp`) |
 
 What each harness actually provides, the assumptions the code makes about it, and what to re-check
 when one of them changes are recorded in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
@@ -62,9 +64,13 @@ offering a control that fails.
 - browse and monitor sessions (`idle`, `busy`, `retry`, `waiting`) — a session a harness reports as
   waiting, on a subagent for instance, reads as working rather than idle, and carries its own marker
   on a wide screen
-- open a session and read messages and progress, thinking and tool calls included, each as its own
-  step rather than folded into the reply
-- copy a message: right-click it, or long-press on a phone, for its text or its markdown
+- open a session and read messages and progress: each reply keeps the agent's work in one Activity
+  section above the answer — its own progress notes, its reasoning, and one compact row per tool call
+  that opens to show the command, the diff or the output. **Settings → Conversation activity**
+  chooses how much of it stays visible while the agent works (its latest update, all its updates,
+  every step, or just a summary line) and after it answers, and whether reasoning is shown
+- copy a message or a code block with its copy button, or select any text and copy it; in the
+  desktop app right-click offers Copy, Paste and Select all as a browser does
 - send prompts from the chat input, including a follow-up typed while the agent is still working
 - stop running work when necessary
 - pick the model a session uses
@@ -214,6 +220,9 @@ published as an installable [PWA](#progressive-web-app-pwa).
 
 ### OpenCode Server Setup
 
+This section describes **OpenCode Legacy (v1)**. The official OpenCode 2
+integration uses ACP; see [OpenCode 2 validation](docs/OPENCODE2_VALIDATION.md).
+
 Start the OpenCode server with network access and Basic Auth.
 
 macOS / Linux (bash/zsh):
@@ -264,7 +273,7 @@ Harness Remote connects to OMP through the bridge included in this repository. T
 - a working `omp` command in `PATH`;
 - a checkout of this repository on the computer that runs OMP.
 
-Start the bridge from the repository root. Restrict every worktree that the phone may access with `--root`; repeat the option to allow more than one root.
+Start the bridge from the repository root. Use `--root` to choose which directories the phone may browse and start new sessions in; repeat the option to allow more than one root. It is not an access boundary; see "What `--root` does and does not restrict" below.
 
 ```bash
 npx --yes ./bridge \
@@ -313,8 +322,20 @@ Expected response:
 
 OMP sessions expose their configured model when ACP provides it, and model changes apply to subsequent prompts. Server slash commands are available: OMP advertises them over ACP, the bridge serves them at `/command`, and the app lists them under **Help → Commands**, with a separate tab for the `skill:` ones. Agent selection and VCS/diff remain unavailable.
 
-A prompt sent while the agent is still working is queued rather than refused: it appears in the conversation
-straight away and runs when the current turn ends. Stopping the session discards anything still queued.
+A prompt sent while the agent is still working is never refused; what happens to it depends on the harness's
+`midTurnPrompt` capability. Claude Code, Codex and DeepSeek Harness (`steer`) take it into the running turn
+straight away, and it appears in the conversation with the harness's reply below it. Every other harness (`queue`) holds it until the current turn ends:
+the app shows it as a **Queued** row above the composer, and it moves into the conversation when the daemon
+starts it. The daemon marks a waiting prompt `queued` in the transcript and reports what it did with each
+prompt (`started`, `queued` or `steered`), so the app never guesses, and the same state survives switching
+Sessions, reloading the app, or a second client. Slash commands always queue. Stopping the session discards
+anything still queued.
+
+An agent can also start a turn on its own. Claude Code does this when a background command, subagent or monitor
+it was waiting on finishes: it resumes with no new prompt. The daemon adopts that turn for a session it has
+prompted. The session reads as working again, and the agent's output and tool calls arrive as a new reply.
+The turn ends after 30 seconds without output, or longer while one of its tool calls is still running. A prompt
+sent meanwhile queues behind it, and Stop cancels it like any other turn.
 
 Session titles come from the title you give a session in the app, otherwise from its first prompt; sessions created outside the app are listed with a generated `Session <id>` title when the ACP listing carries no title.
 
@@ -346,7 +367,7 @@ Codex CLI — hide the paperclip, and the bridge refuses an attachment sent to t
 
 #### What `--root` does and does not restrict
 
-`--root` restricts the bridge's own surface: which directories the app may browse (`/file`, `/path`) and which working directory a new session may use. It is not a sandbox for the agent. Once a session is running, OMP executes with your full user privileges and approves its own tool calls, so it can read and write outside the configured roots exactly as it would on the desktop. Point the bridge only at machines and accounts where you would already let OMP work unattended.
+`--root` restricts the bridge's own surface: which directories the app may browse (`/file`, `/path`) and which working directory a new session may use. It does not restrict existing sessions: any session the adapter knows about can be listed, read, prompted, renamed, deleted or have harness actions run on it by id, and prompting it starts work in that session's own directory, which may be outside every root. Nor does it restrict the OpenCode API that a machine daemon forwards in full under `/v1/agents/<id>/`. It is not a sandbox for the agent. Once a session is running, OMP executes with your full user privileges and approves its own tool calls, so it can read and write outside the configured roots exactly as it would on the desktop. Treat the bridge credentials as full access to that user account, and point the bridge only at machines and accounts where you would already let OMP work unattended.
 
 #### Browser access
 
@@ -356,6 +377,12 @@ Native app builds need no CORS configuration. To use the app from a browser inst
 npx --yes ./bridge --port 4097 --username omp --password "…" --root "$HOME/Software" \
   --cors http://localhost:5173
 ```
+
+#### Harness diagnostics
+
+ACP adapters write all their diagnostics to stderr, because stdout carries the protocol. The bridge, the daemon and the launcher forward to the terminal only the lines that look like failures (`error`, `TypeError`, `failed`, `fatal`, `ENOENT`, …), always prefixed with the harness id, e.g. `[claude]`. Adapter traces such as Claude's `[session/replay]` timings, and its `Unexpected case:` lines for SDK events it does not recognise yet, stay hidden: the adapter skips those events and the session continues. Exit reasons and startup failures are always reported.
+
+Pass `--verbose` or set `HARNESS_REMOTE_VERBOSE=1` to forward the full stderr stream of every harness, including managed OpenCode. On the standalone bridge it also logs each resolved tool permission and each handled agent request.
 
 #### Live synchronization scope
 
@@ -415,11 +442,11 @@ The nickname and hidden-session records live under the bridge state directory:
 clearing or moving it restores PI's native title and listing. ACP does not define
 physical session deletion, so deleted sessions remain in PI's own history.
 
-Unlike OMP, PI's adapter asks before each tool call. **The bridge grants those requests
-automatically**, choosing the broadest allow option the adapter offers, because there is no way
-to prompt you on the phone mid-turn and a refusal silently prevents PI from doing any work at
-all. The practical effect matches OMP, which approves its own tool calls without asking: an
-agent reached through this bridge edits files unattended.
+Unlike OMP, PI's adapter asks before each tool call. **The bridge holds each request until you
+allow or deny it in Harness Remote**, and sends back only the option the adapter actually offers
+(Allow once, Always allow, or Deny). While a request is pending the turn stays alive without
+timing out, so the agent cannot act before you decide. Stopping the turn cancels the pending
+request instead of leaving it actionable.
 
 The bridge's `--root` restriction applies to directory browsing and new-session
 selection; it is not a sandbox for PI. The adapter still runs with the full
@@ -468,14 +495,29 @@ Fable, Opus with 1M context, Haiku — each with the version it stands for, so
 "Sonnet" reads as `Sonnet 5 · Efficient for routine tasks`. Agent selection, server
 slash commands, and VCS/diff are not currently exposed through this bridge.
 
-The adapter also advertises a permission `mode` and an `effort` level, which the app
-does not use yet.
+**Permission modes come from Claude Code itself.** The adapter advertises Manual,
+Accept edits, Plan, Auto and Bypass permissions, and the app shows exactly those under
+**Mode** (toolbar on desktop, the model card above the composer on a phone). Choosing one
+switches the open Session immediately, including for the next tool call of a running turn.
+Bypass permissions switches in one selection like any other mode and stays tinted while it is on. If
+Claude Code reopens an idle Session in its default mode, the bridge puts the chosen mode back.
+See [Session modes](#session-modes).
+
+**Idle Sessions release their Claude process.** A loaded Claude Code Session keeps a
+native `claude` process and its MCP servers alive. The bridge closes a Session after
+30 minutes without activity and keeps at most four open at once, reopening the
+transcript transparently on the next prompt or read. The close happens only when
+Claude Code's own process registry reports that Session as `idle`: a turn in flight,
+a pending request, a background shell/subagent, or a Claude build without that
+registry keeps the Session open. Override the policy with
+`HARNESS_REMOTE_IDLE_UNLOAD_MS` (milliseconds; `0` disables idle unloading) and
+`HARNESS_REMOTE_MAX_LOADED_SESSIONS` (count; `0` removes the cap).
 
 **Rename and delete are bridge-local.** Renames persist in `~/.harness-remote/claude/`
 and survive bridge restarts, but are not propagated to the `claude` CLI itself.
-Deletion hides the session from this bridge and clears its cached data; it does
-not erase Claude Code's own history on disk. Deleted sessions reappear if the
-bridge is started from a fresh state directory.
+Deletion closes a loaded Claude Session, then hides it from this bridge and
+clears its cached data; it does not erase Claude Code's own history on disk.
+Deleted sessions reappear if the bridge is started from a fresh state directory.
 
 **Session visibility is not restricted by `--root`.** The bridge enumerates all
 Claude Code sessions on the machine, potentially spanning every repository the
@@ -483,10 +525,11 @@ user has ever worked in. Anyone holding the bridge credentials can list and read
 every past conversation. The `--root` option only governs directory browsing and
 new-session cwd, not which sessions are visible.
 
-Like PI, the Claude Code adapter asks before each tool call. **The bridge grants
-those requests automatically** — there is no way to prompt on the phone mid-turn
-and a refusal would silently prevent the agent from working. An agent reached
-through this bridge edits files unattended.
+Like PI, the Claude Code adapter asks before each tool call. **The bridge holds
+those requests until you allow or deny them in Harness Remote**; it never grants
+one automatically. The approval card shows the machine, harness, and Session
+directory, plus the exact command and execution directory when the adapter
+supplies them.
 
 The adapter still runs with the full filesystem privileges of the account that
 launched it. Do not expose the bridge directly to the Internet; use a trusted
@@ -518,7 +561,7 @@ npx --yes ./bridge \
   --root "$HOME/Software"
 ```
 
-The `codex` backend defaults to `npx -y @agentclientprotocol/codex-acp@1.1.14` and authenticates
+The `codex` backend defaults to `npx -y @agentclientprotocol/codex-acp@1.13.1` and authenticates
 through the adapter's ChatGPT method, so a `codex login` on the host machine is what the bridge
 uses — an `OPENAI_API_KEY` environment variable works too, but is not required and is not preferred.
 The version is pinned to avoid the same `notarget` issue that motivated pinning the PI adapter. Use
@@ -563,10 +606,11 @@ because Codex only reports the available models as part of the load it is refusi
 visibility is not restricted by `--root`: the bridge enumerates every Codex
 session on the machine.
 
-**The bridge grants tool permissions automatically.** Codex can still ask for
-permission in its CLI mode; through ACP the bridge answers `allow` for every
-request, so an agent reached through this bridge edits files unattended — same
-policy and same caveats as the Claude Code backend.
+**The bridge waits for your decision on tool permissions.** Codex can still ask
+for permission in its CLI mode; through ACP the request appears in Harness
+Remote until you allow or deny it. Nothing is granted automatically, and the
+same caveats as the Claude Code backend apply to what the agent can reach once
+you approve an action.
 
 ## Run Locally (Web)
 
@@ -628,12 +672,51 @@ Against an OpenCode server, spoken directly: `/global/health`, `/global/event`, 
 For OMP, PI, Claude Code, and Codex CLI the bridge implements a deliberate subset of those paths,
 plus its own `/v1/health` and `/v1/capabilities`. OMP also exposes generic session action discovery
 and invocation through `/session/:id/action` and `/session/:id/action/:name` when a known host
-extension is loaded. Capabilities tell the app which APIs are supported so it hides the rest rather
+extension is loaded. Every ACP harness also answers `GET /session/:id/mode` and
+`POST /session/:id/mode` (see [Session modes](#session-modes)). Capabilities tell the app which APIs are supported so it hides the rest rather
 than calling something that 404s. [CONTRIBUTING.md](CONTRIBUTING.md) lists exactly what the bridge
 does and does not answer.
 
 What each harness actually provides behind those paths, and what to re-check when one of them
 changes, is in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md).
+
+### Session modes
+
+A tool permission request offers what the harness offers: Allow once, Always allow, or Deny.
+"Always allow" is scoped by the harness, usually to that kind of tool or command, so it does
+not stop the next, different request. To ask less often, switch the Session's **mode**: the
+harness's own setting for how much it does without asking.
+
+The modes are never invented by Harness Remote. The bridge reads them from the harness over
+ACP (the `configOptions` entry with `category: "mode"`, or the older `modes` field) and shows
+their own names and descriptions. As advertised today:
+
+| Harness | Modes |
+| --- | --- |
+| Claude Code | Manual (default), Accept edits, Plan, Auto, Bypass permissions |
+| Codex | Ask for approval, Approve for me (default), Full access |
+| OpenCode 2 | build (default), plan |
+| Oh My Pi | Default, Plan |
+| PI | none (the Mode control is hidden) |
+
+- `GET /session/:id/mode` answers `{ loaded, currentModeId, modes: [{ id, name, description, unrestricted }] }`
+  without opening the Session; `loaded: false` means the bridge has not opened it yet.
+  `?load=1` opens it, which is what the app does when you open the picker.
+- A harness whose profile sets `sessionModes: false` (PI) answers `{ loaded: true, modes: [] }` and
+  refuses a switch without reopening the Session; the app hides the Mode control for it.
+- `POST /session/:id/mode` with `{ "modeId": "…" }` switches through `session/set_config_option`
+  (or `session/set_mode` for an adapter with only the older field). A mode the Session does not
+  offer is refused.
+- `unrestricted` marks a mode that removes approvals altogether (Claude Code's Bypass
+  permissions, Codex's Full access). One selection switches into it, like any other mode; the
+  app tints the list entry and the Mode control while it is on.
+- A harness reopens an unloaded Session in its default mode. The bridge remembers the mode chosen
+  through Harness Remote and applies it again after the reopen, and after a daemon or machine
+  restart too: the choices are kept in `session-modes.json` in the harness's state directory. When
+  the harness changes mode by itself (Claude Code leaving Plan), that new mode is the one remembered.
+- The mode last chosen through Harness Remote for a harness is that harness's default: a new
+  Session starts in it, as with a harness's own default-mode setting. A mode the harness no longer
+  offers is ignored and the harness default stays. Nothing is applied before a first choice.
 
 ## Contributing
 

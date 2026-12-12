@@ -236,8 +236,7 @@ function startFakeDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -273,11 +272,13 @@ let browser
 try {
   await ready(APP_ORIGIN)
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1000, height: 800 } })
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1000, height: 800 } })
   const page = await context.newPage()
   const pageErrors = []
   page.on("pageerror", (error) => pageErrors.push(error))
   await page.addInitScript(({ key, port }) => {
+    // These smokes open Session rows directly; Classic keeps Projects expanded.
+    localStorage.setItem("harness-remote.skin", "classic")
     localStorage.setItem(key, JSON.stringify([{
       id: "machine-outcome-smoke",
       name: "Outcome Smoke",
@@ -304,6 +305,8 @@ try {
   await send.click()
   await page.getByText(REPLY, { exact: true }).waitFor({ state: "visible", timeout: 12_000 })
   await outcomePanel.getByText(/Needs authorization · feature\/outcome-review · Dirty · 2 changed files/).waitFor({ state: "visible", timeout: 12_000 })
+  // On a wide pane the detail is a popover, and clicking Send outside it closed it.
+  if (await outcomePanel.getByRole("button").getAttribute("aria-expanded") !== "true") await outcomePanel.getByRole("button").click()
   await outcomePanel.getByText("src/after.ts", { exact: true }).waitFor({ state: "visible" })
   await outcomePanel.getByText(/1 target-side authorization request is pending/i).waitFor({ state: "visible" })
 

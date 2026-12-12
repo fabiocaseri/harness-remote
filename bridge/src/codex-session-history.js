@@ -3,6 +3,7 @@ import { open, readdir } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { scanLinesBackward } from "./backward-line-scan.js"
+import { stripAmbientContext } from "./ambient-context.js"
 
 const MODEL_CONTEXT_LOOKBACK_BYTES = 4 * 1024 * 1024
 
@@ -37,16 +38,20 @@ function messageFromRecord(sessionID, record, offset) {
   if (record?.type !== "event_msg") return undefined
   const payload = record.payload
   const completedItem = payload?.type === "item_completed" ? payload.item : undefined
-  const role = payload?.type === "user_message" || completedItem?.type === "UserMessage" ? "user"
+  // A `/goal` prompt is recorded as the goal it set, not as a user message.
+  const goal = payload?.type === "thread_goal_updated" && payload.goal?.status === "active" && typeof payload.goal.objective === "string"
+    ? payload.goal.objective : undefined
+  const role = goal || payload?.type === "user_message" || completedItem?.type === "UserMessage" ? "user"
     : payload?.type === "agent_message" || payload?.type === "agent_reasoning"
       || completedItem?.type === "AgentMessage" || completedItem?.type === "Reasoning" ? "assistant"
       : undefined
   if (!role) return undefined
 
   const type = payload.type === "agent_reasoning" || completedItem?.type === "Reasoning" ? "reasoning" : "text"
-  const text = completedItem ? textFromCompletedItem(completedItem)
+  const raw = goal ? `/goal ${goal}` : completedItem ? textFromCompletedItem(completedItem)
     : payload.type === "agent_reasoning" ? payload.text
       : payload.message
+  const text = role === "user" ? stripAmbientContext(raw) : raw
   if (typeof text !== "string" || !text) return undefined
 
   // Rollouts are append-only. A byte offset is therefore both unique inside the file and stable as
@@ -163,7 +168,7 @@ async function readCodexPage(file, sessionID, { limit = 100, before } = {}) {
  * records also hold instruction blocks Codex feeds the model, AGENTS.md, the plugin list and desktop
  * app context under the `user` role, which would surface as the user's own turns.
  */
-export function createCodexHistoryLoader(sessionRoot = path.join(homedir(), ".codex", "sessions")) {
+export function createCodexHistoryLoader(sessionRoot = path.join(process.env.CODEX_HOME || path.join(homedir(), ".codex"), "sessions")) {
   const sessionFiles = new Map()
 
   async function locateSession(sessionID) {

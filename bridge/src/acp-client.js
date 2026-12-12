@@ -1,10 +1,17 @@
 import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
+import { stat } from "node:fs/promises"
+import { withoutGatewayCredentials } from "./child-environment.js"
+import { ConsoleOutputDecoder } from "./console-output-decoder.js"
+import { closeOwnedChildProcess, ownChildProcess } from "./managed-child-process.js"
 
 // An adapter launched through `npx` downloads itself on first use, which takes far longer
 // than a warm start. Ten seconds failed on a cold PI adapter while npm was still fetching.
 const START_TIMEOUT_MS = 90_000
 const REQUEST_TIMEOUT_MS = 30_000
+// A tool can legitimately wait for external work long after the prompt's ordinary idle window.
+// Keep a bounded watchdog so an adapter that never answers can still release the turn.
+const ACTIVE_TOOL_TIMEOUT_MS = 2 * 60 * 60_000
 /** Kept so a failed handshake can report why the adapter died instead of just its exit code. */
 const STDERR_KEPT_CHARS = 600
 
@@ -24,25 +31,32 @@ export class AcpClient extends EventEmitter {
   #command
   #args
   #spawn
-  #permissionMode
   #preferredAuthMethod
+  #authenticate
+  #environment
+  #cwd
   #child
   #buffer = ""
   #nextID = 1
   #pending = new Map()
+  #pendingPermissions = new Map()
+  #processGeneration = 0
   #starting
+  #closingPromise
   #agentInfo
   #promptCapabilities = {}
   #sessionCapabilities = {}
   #stderr = ""
   #stderrPartial = ""
 
-  constructor({ command = "omp", args = ["acp"], permissionMode = "deny", preferredAuthMethod, spawnProcess = spawn } = {}) {
+  constructor({ command = "omp", args = ["acp"], permissionMode: _permissionMode, preferredAuthMethod, authenticate = true, environment = {}, cwd, spawnProcess = spawn } = {}) {
     super()
     this.#command = command
     this.#args = args
-    this.#permissionMode = permissionMode
     this.#preferredAuthMethod = preferredAuthMethod
+    this.#authenticate = authenticate !== false
+    this.#environment = environment && typeof environment === "object" ? { ...environment } : {}
+    this.#cwd = typeof cwd === "string" && cwd ? cwd : undefined
     this.#spawn = spawnProcess
   }
 
@@ -83,7 +97,9 @@ export class AcpClient extends EventEmitter {
       ...(pending.configID ? { configID: pending.configID } : {}),
       ageMs: Math.max(0, now - pending.startedAt),
       idleMs: Math.max(0, now - pending.lastActivityAt),
-      timeoutMs: pending.timeoutMs
+      timeoutMs: pending.timeoutMs,
+      watchdogMs: pending.watchdogMs,
+      activeToolCalls: pending.toolCalls.size
     }))
     const listenerCounts = Object.fromEntries(
       this.eventNames().map((eventName) => [String(eventName), this.listenerCount(eventName)])
@@ -101,17 +117,33 @@ export class AcpClient extends EventEmitter {
   }
 
   async start(timeoutMs = START_TIMEOUT_MS) {
-    if (this.#child) return
+    if (this.#closingPromise) await this.#closingPromise
     if (this.#starting) return this.#starting
-    this.#starting = this.#start(timeoutMs)
+    if (this.#child) return
+    const starting = this.#start(timeoutMs)
+    this.#starting = starting
     try {
-      await this.#starting
+      await starting
     } finally {
-      this.#starting = undefined
+      if (this.#starting === starting) this.#starting = undefined
     }
   }
 
   async #start(timeoutMs) {
+    if (this.#cwd && this.#spawn === spawn) {
+      let directory
+      try {
+        directory = await stat(this.#cwd)
+      } catch (error) {
+        const detail = error?.code === "ENOENT" || error?.code === "ENOTDIR"
+          ? "does not exist"
+          : "cannot be accessed"
+        throw new Error(`Session project directory ${detail}: ${this.#cwd}. Restore the project directory before reopening this Session.`, { cause: error })
+      }
+      if (!directory.isDirectory()) {
+        throw new Error(`Session project path is not a directory: ${this.#cwd}`)
+      }
+    }
     const deadline = Date.now() + Math.max(1, timeoutMs)
     const remaining = (phase) => {
       const value = deadline - Date.now()
@@ -121,31 +153,51 @@ export class AcpClient extends EventEmitter {
     const windowsCommand = process.platform === "win32" && this.#spawn === spawn && /\.(cmd|bat)$/i.test(this.#command)
       ? process.env.ComSpec ?? "cmd.exe"
       : this.#command
-    const windowsArgs = windowsCommand === this.#command
-      ? this.#args
-      : ["/d", "/s", "/c", this.#command, ...this.#args]
+    const throughShell = windowsCommand !== this.#command
+    const windowsArgs = throughShell
+      ? ["/d", "/s", "/c", this.#command, ...this.#args]
+      : this.#args
     const child = this.#spawn(windowsCommand, windowsArgs, {
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      env: withoutGatewayCredentials({ ...process.env, ...this.#environment }),
+      ...(this.#cwd ? { cwd: this.#cwd } : {})
     })
+    ownChildProcess(child)
     this.#child = child
+    this.#processGeneration += 1
     // Each attempt reports its own stderr. Carrying the buffer across restarts made every exit
     // message repeat the previous ones, so a single "pi-acp: not found" arrived three times over.
     this.#stderr = ""
     this.#stderrPartial = ""
     child.stdout.setEncoding("utf8")
-    child.stderr.setEncoding("utf8")
-    child.stdout.on("data", (chunk) => this.#consume(chunk))
-    child.stderr.on("data", (chunk) => {
+    const receiveStderr = (chunk) => {
+      if (!chunk) return
       this.#stderr = `${this.#stderr}${chunk}`.slice(-STDERR_KEPT_CHARS)
       // Emit whole lines. A chunk boundary falls wherever the pipe happens to flush, so a listener
       // that prefixes what it receives would otherwise print `[pi] sh: 1: [pi] pi-acp: not found`.
       const pending = `${this.#stderrPartial}${chunk}`.split(/\r?\n/)
       this.#stderrPartial = pending.pop() ?? ""
       for (const line of pending) this.emit("stderr", line)
-    })
-    child.on("error", (error) => this.#handleExit(error))
+    }
+    // cmd.exe reports a missing command in the console OEM code page, not UTF-8, so its
+    // "non è riconosciuto" would reach the user as "non � riconosciuto".
+    const stderrDecoder = throughShell ? new ConsoleOutputDecoder() : undefined
+    if (stderrDecoder) {
+      child.stderr.on("data", (chunk) => receiveStderr(stderrDecoder.write(chunk)))
+    } else {
+      child.stderr.setEncoding("utf8")
+      child.stderr.on("data", receiveStderr)
+    }
+    child.stdout.on("data", (chunk) => this.#consume(chunk, child))
+    // Writing to an adapter that has already exited (a CLI that is not installed exits at once)
+    // fails with EPIPE on its stdin. The write callback rejects that request and the exit handler
+    // reports the adapter; without a listener the stream error would crash the whole daemon.
+    child.stdin?.on?.("error", () => {})
+    child.on("error", (error) => this.#handleExit(error, child))
     child.on("exit", (code, signal) => {
+      if (this.#child !== child) return
+      if (stderrDecoder) receiveStderr(stderrDecoder.end())
       if (this.#stderrPartial) {
         this.emit("stderr", this.#stderrPartial)
         this.#stderrPartial = ""
@@ -153,7 +205,7 @@ export class AcpClient extends EventEmitter {
       const reason = this.#stderrSummary()
       this.#handleExit(new Error(
         `ACP adapter exited (${code ?? "unknown"}${signal ? `, ${signal}` : ""})${reason ? `: ${reason}` : ""}`
-      ))
+      ), child)
     })
 
     try {
@@ -171,16 +223,20 @@ export class AcpClient extends EventEmitter {
       // environment variable that is usually unset, and fail later at inference rather than here.
       // Codex's adapter lists `api-key` first too, but its ChatGPT login method is what reads a
       // `codex login` from disk, so a profile may name the method its harness expects.
-      const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
-      let authMethod = this.#preferredAuthMethod
-        ? authMethods.find((method) => method?.id === this.#preferredAuthMethod)
-        : undefined
-      authMethod ??= authMethods.find((method) => method?.id === "agent")
-        ?? authMethods.find((method) => method?.id && method.type !== "env_var")
-        ?? authMethods.find((method) => method?.id)
-      if (authMethod) await this.request("authenticate", { methodId: authMethod.id }, remaining("authenticate"))
+      if (this.#authenticate) {
+        const authMethods = Array.isArray(initialized.authMethods) ? initialized.authMethods : []
+        let authMethod = this.#preferredAuthMethod
+          ? authMethods.find((method) => method?.id === this.#preferredAuthMethod)
+          : undefined
+        authMethod ??= authMethods.find((method) => method?.id === "agent")
+          ?? authMethods.find((method) => method?.id && method.type !== "env_var")
+          ?? authMethods.find((method) => method?.id)
+        if (authMethod) await this.request("authenticate", { methodId: authMethod.id }, remaining("authenticate"))
+      }
     } catch (error) {
-      this.close()
+      // A concurrent close may already have released this child and allowed a later start. Never
+      // let an earlier handshake's rejection close that newer process.
+      if (this.#child === child) await this.close()
       throw error
     }
   }
@@ -206,6 +262,9 @@ export class AcpClient extends EventEmitter {
         startedAt,
         lastActivityAt: startedAt,
         timeoutMs,
+        watchdogMs: timeoutMs,
+        toolCalls: new Set(),
+        permissionRequests: new Set(),
         resetTimeout: undefined
       }
       const expire = () => {
@@ -215,7 +274,9 @@ export class AcpClient extends EventEmitter {
       pending.resetTimeout = () => {
         pending.lastActivityAt = Date.now()
         clearTimeout(pending.timer)
-        pending.timer = setTimeout(expire, timeoutMs)
+        if (pending.permissionRequests.size) return
+        pending.watchdogMs = pending.toolCalls.size ? Math.max(timeoutMs, ACTIVE_TOOL_TIMEOUT_MS) : timeoutMs
+        pending.timer = setTimeout(expire, pending.watchdogMs)
       }
       pending.resetTimeout()
       this.#pending.set(id, pending)
@@ -252,17 +313,33 @@ export class AcpClient extends EventEmitter {
   close() {
     const child = this.#child
     this.#child = undefined
-    if (child && !child.killed) child.kill()
+    this.#pendingPermissions.clear()
     this.#rejectPending(new Error("ACP adapter closed"))
+    this.#starting = undefined
+    if (!child) return this.#closingPromise || Promise.resolve()
+    const closing = closeOwnedChildProcess(child)
+    this.#closingPromise = closing
+    void closing.finally(() => {
+      if (this.#closingPromise === closing) this.#closingPromise = undefined
+    }).catch(() => {})
+    return closing
   }
 
-  #consume(chunk) {
+  #consume(chunk, child) {
+    if (this.#child !== child) return
     this.#buffer += chunk
     let boundary = this.#buffer.indexOf("\n")
     while (boundary !== -1) {
       const line = this.#buffer.slice(0, boundary).trim()
       this.#buffer = this.#buffer.slice(boundary + 1)
-      if (line) this.#consumeMessage(line)
+      if (line) {
+        // A listener throwing here would escape the stdout handler and crash the whole bridge.
+        try {
+          this.#consumeMessage(line)
+        } catch (error) {
+          this.emit("protocol-error", new Error(`ACP adapter message handling failed: ${error?.message ?? error}`, { cause: error }))
+        }
+      }
       boundary = this.#buffer.indexOf("\n")
     }
   }
@@ -275,18 +352,26 @@ export class AcpClient extends EventEmitter {
       this.emit("protocol-error", new Error("ACP adapter emitted invalid JSON"))
       return
     }
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      this.emit("protocol-error", new Error("ACP adapter emitted a non-object JSON-RPC message"))
+      return
+    }
 
     // A long ACP prompt is alive as long as that same Session keeps producing protocol traffic.
     // Treat its timeout as an inactivity watchdog, not a wall-clock cap on legitimate long turns.
-    if (typeof message.params?.sessionId === "string") this.#touchSessionActivity(message.params.sessionId)
+    if (typeof message.params?.sessionId === "string") this.#touchSessionActivity(message.params.sessionId, message.params.update)
 
     // A JSON-RPC message carrying both an id and a method is an agent-initiated
-    // request. An unanswered request would stall the agent until the prompt
-    // timeout, so always reply.
+    // request. Permission requests stay pending until the user chooses explicitly.
     if (message.id !== undefined && message.method) {
+      if (message.method === "session/request_permission") {
+        if (this.#holdPermissionRequest(message.id, message.params)) {
+          this.emit("permission-request", { id: message.id, params: message.params })
+        }
+      } else {
+        this.#respondUnsupported(message.id, message.method)
+      }
       this.emit("agent-request", message)
-      if (message.method === "session/request_permission") this.#respondPermission(message.id, message.params)
-      else this.#respondUnsupported(message.id, message.method)
       return
     }
     if (message.id !== undefined) {
@@ -301,33 +386,79 @@ export class AcpClient extends EventEmitter {
     if (message.method) this.emit("notification", message)
   }
 
-  #touchSessionActivity(sessionID) {
+  #touchSessionActivity(sessionID, update) {
     for (const pending of this.#pending.values()) {
       if (pending.method !== "session/prompt" || pending.sessionID !== sessionID) continue
+      if ((update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update")
+        && typeof update.toolCallId === "string") {
+        if (["completed", "error", "failed", "cancelled"].includes(update.status)) pending.toolCalls.delete(update.toolCallId)
+        else pending.toolCalls.add(update.toolCallId)
+      }
       pending.resetTimeout?.()
     }
   }
 
-  /**
-   * A tool call stalls without an answer, and answering with an error silently stops the agent
-   * from doing any work. PI reported success while touching no file. Granting matches OMP,
-   * whose agent approves its own tool calls and never asks, and there is no way to prompt the
-   * user mid-turn on a phone. `allow_once` is preferred over `allow_always` so the grant covers
-   * this call rather than writing a lasting permission into the harness's own state.
-   */
-  #respondPermission(id, params) {
-    if (!this.#child?.stdin.writable) return
-    const options = Array.isArray(params?.options) ? params.options : []
-    const allowed = this.#permissionMode === "allow"
-      ? options.find((option) => option.kind === "allow_once")
-        ?? options.find((option) => option.kind === "allow_always")
-        ?? options.find((option) => typeof option.kind === "string" && option.kind.startsWith("allow"))
-      : undefined
-    const outcome = allowed?.optionId
-      ? { outcome: "selected", optionId: allowed.optionId }
-      : { outcome: "cancelled" }
-    this.emit("permission", { optionId: allowed?.optionId })
-    this.#child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: { outcome } })}\n`)
+  #holdPermissionRequest(id, params) {
+    if (!this.#child || !this.#child.stdin?.writable) return false
+    if ((typeof id !== "string" && typeof id !== "number") || this.#pendingPermissions.has(id)) {
+      this.emit("protocol-error", new Error("ACP adapter emitted an invalid or duplicate permission request id"))
+      return false
+    }
+    this.#pendingPermissions.set(id, {
+      child: this.#child,
+      generation: this.#processGeneration,
+      sessionID: params?.sessionId,
+      options: Array.isArray(params?.options) ? params.options : []
+    })
+    this.#setPermissionWaiting(params?.sessionId, id, true)
+    return true
+  }
+
+  #setPermissionWaiting(sessionID, id, waiting) {
+    if (typeof sessionID !== "string") return
+    for (const pending of this.#pending.values()) {
+      if (pending.method !== "session/prompt" || pending.sessionID !== sessionID) continue
+      if (waiting) pending.permissionRequests.add(id)
+      else pending.permissionRequests.delete(id)
+      pending.resetTimeout?.()
+    }
+  }
+
+  /** Cancel every pending permission request owned by a stopped Session. */
+  cancelPermissions(sessionID) {
+    if (typeof sessionID !== "string") return
+    for (const [id, pending] of this.#pendingPermissions) {
+      if (pending.sessionID !== sessionID) continue
+      // Remove before writing so a late UI reply cannot race the cancellation.
+      this.#pendingPermissions.delete(id)
+      this.#setPermissionWaiting(sessionID, id, false)
+      if (pending.child === this.#child && pending.generation === this.#processGeneration && pending.child.stdin?.writable) {
+        pending.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: { outcome: "cancelled" } })}\n`)
+      }
+    }
+  }
+
+  /** Resolve a pending permission request with an explicit user choice. */
+  replyPermission(id, reply) {
+    const pending = this.#pendingPermissions.get(id)
+    if (!pending) throw new Error("ACP permission request is no longer pending")
+    if (pending.child !== this.#child || pending.generation !== this.#processGeneration || !pending.child.stdin?.writable) {
+      this.#pendingPermissions.delete(id)
+      throw new Error("ACP permission request belongs to an inactive adapter process")
+    }
+    const kinds = { once: ["allow_once"], always: ["allow_always"], reject: ["reject_once", "reject_always"] }
+    const allowedKinds = kinds[reply]
+    if (!allowedKinds) throw new Error("Permission reply must be once, always, or reject")
+    const option = pending.options.find((candidate) => allowedKinds.includes(candidate?.kind)
+      && (typeof candidate.optionId === "string" || typeof candidate.optionId === "number"))
+    if (!option && reply !== "reject") throw new Error(`ACP permission request does not offer ${reply}`)
+
+    // Remove before writing so duplicate replies cannot ever reach the adapter.
+    this.#pendingPermissions.delete(id)
+    this.#setPermissionWaiting(pending.sessionID, id, false)
+    const outcome = option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" }
+    pending.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: { outcome } })}\n`)
+    return true
   }
 
   #respondUnsupported(id, method) {
@@ -346,9 +477,10 @@ export class AcpClient extends EventEmitter {
     return lines.slice(-3).join(" ")
   }
 
-  #handleExit(error) {
-    if (!this.#child) return
+  #handleExit(error, child) {
+    if (!child || this.#child !== child) return
     this.#child = undefined
+    this.#pendingPermissions.clear()
     this.#rejectPending(error)
     this.emit("exit", error)
   }
