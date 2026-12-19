@@ -195,8 +195,7 @@ function startFakeDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -243,7 +242,8 @@ function stopServer(server) {
 
 async function openAndAssert(page, title, marker, absentMarker) {
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible", timeout: 12_000 })
-  await page.getByRole("button", { name: new RegExp(title) }).click()
+  // Recent lists the Session again above its Project; either row opens it.
+  await page.getByRole("button", { name: new RegExp(title) }).first().click()
   await page.getByRole("heading", { name: title }).waitFor({ state: "visible", timeout: 12_000 })
   await page.locator(".tdw-work-thread-conversation").waitFor({ state: "visible", timeout: 12_000 })
   await page.getByText(marker, { exact: true }).waitFor({ state: "visible", timeout: 12_000 })
@@ -265,7 +265,7 @@ async function openAndAssert(page, title, marker, absentMarker) {
 
 async function openAndAssertHistoryFailure(page) {
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible", timeout: 12_000 })
-  await page.getByRole("button", { name: new RegExp(TITLE_BROKEN) }).click()
+  await page.getByRole("button", { name: new RegExp(TITLE_BROKEN) }).first().click()
   await page.getByRole("heading", { name: TITLE_BROKEN }).waitFor({ state: "visible", timeout: 12_000 })
   const failure = page.locator(".uw-transcript-error")
   await failure.waitFor({ state: "visible", timeout: 12_000 })
@@ -282,7 +282,7 @@ try {
   preview = startPreview()
   await ready(APP_ORIGIN)
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   const pageErrors = []
   page.on("pageerror", (error) => pageErrors.push(error.message))
@@ -311,3 +311,7 @@ try {
   stopPreview(preview)
   stopServer(daemon)
 }
+
+// The rail is the entry point for Session navigation; exercise its machine pagination and scrolling
+// through the same CI entry point, after the transcript-navigation fixture has been cleaned up.
+await import("./native-session-rail-pagination-smoke.mjs")

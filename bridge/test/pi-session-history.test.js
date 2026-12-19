@@ -27,6 +27,90 @@ function visible(messages) {
   return messages.map((message) => ({ role: message.info.role, text: message.parts.map((part) => part.text ?? "").join("") }))
 }
 
+test("native PI activity keeps a detached compaction busy without any message chunks", async () => {
+  const { root, sessionID, project } = await fixture()
+  class NativePi extends EventEmitter {
+    async listSessions() { return [{ sessionId: sessionID, cwd: project }] }
+    async request(method) {
+      if (method === "session/load") return {}
+      if (method === "session/prompt") return { stopReason: "end_turn" }
+      throw new Error(`Unexpected request ${method}`)
+    }
+    activity(active) {
+      this.emit("notification", { method: "_harness_remote/pi_activity", params: { sessionId: sessionID, active } })
+    }
+  }
+  const acp = new NativePi()
+  const loader = createPiHistoryLoader(root)
+  // Even if the journal still ends in an apparently finished reply, native compaction wins.
+  loader.turnSettledSince = async () => true
+  const service = new AcpService(acp, { historyLoader: loader, agentTurnSettleIdleMs: 10 })
+  await service.promptAndWait(sessionID, "/goal-resume")
+  acp.activity(true)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(service.status(sessionID).type, "busy")
+  acp.activity(false)
+  assert.equal(service.status(sessionID).type, "idle")
+})
+
+test("PI keeps an extension turn and its slash command during a quiet journal gap", { timeout: 5000 }, async () => {
+  const { root, sessionID, file, project } = await fixture()
+  class CommandPi extends EventEmitter {
+    async listSessions() { return [{ sessionId: sessionID, cwd: project }] }
+    notify() {}
+    async request(method) {
+      if (method === "session/load") return {}
+      if (method === "session/prompt") return { stopReason: "end_turn" }
+      throw new Error(`Unexpected request ${method}`)
+    }
+  }
+  const acp = new CommandPi()
+  const historyLoader = createPiHistoryLoader(root)
+  let observedQuietGap = false
+  const readTerminal = historyLoader.turnSettledSince
+  historyLoader.turnSettledSince = async (...args) => {
+    const settled = await readTerminal(...args)
+    if (!settled) observedQuietGap = true
+    return settled
+  }
+  const service = new AcpService(acp, {
+    historyLoader, agentTurnGraceMs: 0, agentTurnSettleIdleMs: 20
+  })
+  await service.promptAndWait(sessionID, "/goal-resume")
+  const idle = await service.messagePage(sessionID)
+  assert.deepEqual(visible(idle.messages).map((message) => message.text), ["First prompt", "Complete PI answer", "/goal-resume"])
+  await service.messages(sessionID, true)
+  acp.emit("notification", { method: "session/update", params: {
+    sessionId: sessionID,
+    update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Resuming the goal" } }
+  } })
+  for (let attempt = 0; attempt < 100 && !observedQuietGap; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(observedQuietGap, true)
+  assert.equal(service.status(sessionID).type, "busy")
+  assert.deepEqual(visible((await service.messagePage(sessionID)).messages).map((message) => message.text),
+    ["First prompt", "Complete PI answer", "/goal-resume", "Resuming the goal"])
+
+  const records = (await readFile(file, "utf8")).trim().split("\n").map(JSON.parse)
+  records.push({
+    type: "compaction", id: "compact", parentId: "n1", timestamp: new Date().toISOString()
+  })
+  await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n")
+  assert.equal(await readTerminal(sessionID, Date.now() - 1_000), false, "compaction does not end the turn")
+  records.push({
+    type: "message", id: "resumed", parentId: "compact", timestamp: new Date(Date.now() + 1_000).toISOString(),
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Goal resumed" }] }
+  })
+  await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n")
+  for (let attempt = 0; attempt < 100 && service.status(sessionID).type === "busy"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(service.status(sessionID).type, "idle")
+  assert.deepEqual(visible((await service.messagePage(sessionID)).messages).map((message) => message.text),
+    ["First prompt", "Complete PI answer", "/goal-resume", "Goal resumed"])
+})
+
 test("PI journal loader reads the authoritative current branch without opening ACP", async () => {
   const { root, sessionID } = await fixture()
   const loader = createPiHistoryLoader(root)
@@ -34,6 +118,8 @@ test("PI journal loader reads the authoritative current branch without opening A
     { role: "user", text: "First prompt" },
     { role: "assistant", text: "Complete PI answer" }
   ])
+  assert.equal(await loader.activityAt(sessionID), Date.parse("2026-08-18T10:00:02.000Z"),
+    "session_info records for renames must not change the last activity")
 })
 
 test("PI journal loader follows the current leaf instead of replaying abandoned branches", async () => {
@@ -52,6 +138,44 @@ test("PI journal loader follows the current leaf instead of replaying abandoned 
     { role: "user", text: "First prompt" },
     { role: "assistant", text: "Complete PI answer" }
   ])
+})
+
+test("PI journal keeps tool calls and results in the assistant activity across paged reads", async () => {
+  const { root, sessionID, file, project } = await fixture()
+  const records = [
+    { type: "session", version: 3, id: sessionID, parentId: null, timestamp: "2026-08-18T10:00:00.000Z", cwd: project },
+    { type: "message", id: "u1", parentId: sessionID, timestamp: "2026-08-18T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "Read the file" }] } },
+    { type: "message", id: "a1", parentId: "u1", timestamp: "2026-08-18T10:00:02.000Z", message: { role: "assistant", content: [
+      { type: "thinking", thinking: "I should inspect it" },
+      { type: "toolCall", id: "call-read", name: "read", arguments: { path: "probe.txt" } }
+    ] } },
+    { type: "message", id: "r1", parentId: "a1", timestamp: "2026-08-18T10:00:03.000Z", message: { role: "toolResult", toolCallId: "call-read", toolName: "read", content: [{ type: "text", text: "file contents" }], isError: false } },
+    { type: "message", id: "a2", parentId: "r1", timestamp: "2026-08-18T10:00:04.000Z", message: { role: "assistant", content: [
+      { type: "toolCall", id: "call-fail", name: "bash", arguments: { command: "false" } }
+    ] } },
+    { type: "message", id: "r2", parentId: "a2", timestamp: "2026-08-18T10:00:05.000Z", message: { role: "toolResult", toolCallId: "call-fail", toolName: "bash", content: [{ type: "text", text: "failed" }], isError: true } },
+    { type: "message", id: "a3", parentId: "r2", timestamp: "2026-08-18T10:00:06.000Z", message: { role: "assistant", content: [{ type: "text", text: "Done" }] } }
+  ]
+  await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n")
+  const loader = createPiHistoryLoader(root)
+  const full = await loader(sessionID)
+  assert.deepEqual(full.map((message) => message.info.id), ["u1", "a1", "a2", "a3"])
+  assert.deepEqual(full[1].parts.map((part) => part.type), ["reasoning", "tool"])
+  assert.deepEqual(full[1].parts[1].state, {
+    status: "completed", input: { path: "probe.txt" }, title: "read", output: "file contents",
+    time: { start: Date.parse(records[2].timestamp), end: Date.parse(records[3].timestamp) }
+  })
+  assert.equal(full[2].parts[0].state.status, "error")
+  assert.equal(full[2].parts[0].state.output, "failed")
+
+  const pages = []
+  let page = await loader.page(sessionID, { limit: 1 })
+  while (true) {
+    pages.push(...page.messages)
+    if (!page.before) break
+    page = await loader.page(sessionID, { limit: 1, before: page.before })
+  }
+  assert.deepEqual(pages.reverse(), full)
 })
 
 test("PI journal pager follows only the active branch across cursor pages", async () => {
@@ -180,6 +304,52 @@ test("PI journal stays authoritative after an ACP load when a provider error was
     "opening PI via ACP for models must not replace the journal with a partial replay")
 })
 
+test("PI history treats only native aborted assistant messages as cancellations", async () => {
+  const { root, sessionID, file, project } = await fixture()
+  const records = [
+    { type: "session", version: 3, id: sessionID, parentId: null, timestamp: "2026-08-18T10:00:00.000Z", cwd: project },
+    { type: "message", id: "u1", parentId: sessionID, timestamp: "2026-08-18T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "First prompt" }] } },
+    { type: "message", id: "cancel-empty", parentId: "u1", timestamp: "2026-08-18T10:00:02.000Z", message: { role: "assistant", content: [], stopReason: "aborted", errorMessage: "Request aborted" } },
+    { type: "message", id: "cancel-partial", parentId: "cancel-empty", timestamp: "2026-08-18T10:00:03.000Z", message: { role: "assistant", content: [{ type: "thinking", thinking: "Partial reasoning" }, { type: "text", text: "Partial answer" }], stopReason: "aborted", errorMessage: "Request aborted" } },
+    { type: "message", id: "u2", parentId: "cancel-partial", timestamp: "2026-08-18T10:00:04.000Z", message: { role: "user", content: [{ type: "text", text: "Follow-up" }] } },
+    { type: "message", id: "failure", parentId: "u2", timestamp: "2026-08-18T10:00:05.000Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Request aborted" } },
+    { type: "thinking_level_change", id: "level", parentId: "failure", timestamp: "2026-08-18T10:00:06.000Z", thinkingLevel: "high" },
+    { type: "message", id: "a3", parentId: "level", timestamp: "2026-08-18T10:00:07.000Z", message: { role: "assistant", provider: "openrouter", model: "qwen/qwen3.8-27b:free", content: [{ type: "text", text: "Follow-up answer" }], stopReason: "stop" } }
+  ]
+  await writeFile(file, records.map((record) => JSON.stringify(record)).join("\n") + "\n")
+
+  const loader = createPiHistoryLoader(root)
+  const full = await loader(sessionID)
+  assert.deepEqual(full.map((message) => message.info.id), ["u1", "cancel-empty", "cancel-partial", "u2", "failure", "a3"])
+  assert.deepEqual(visible(full), [
+    { role: "user", text: "First prompt" },
+    { role: "assistant", text: "" },
+    { role: "assistant", text: "Partial reasoningPartial answer" },
+    { role: "user", text: "Follow-up" },
+    { role: "assistant", text: "" },
+    { role: "assistant", text: "Follow-up answer" }
+  ])
+  assert.deepEqual(full.map((message) => message.info.interrupted === true), [false, true, true, false, false, false],
+    "a Stop is kept as a neutral interruption, even when it produced no output yet")
+  assert.equal(full[2].info.error, undefined, "aborted partial output remains history without a failed-turn marker")
+  assert.deepEqual(full[4].info.error, { name: "HarnessTurnError", message: "Request aborted" },
+    "an error stop remains a failure even when its provider text says request aborted")
+
+  const pageGroups = []
+  let page = await loader.page(sessionID, { limit: 2 })
+  assert.deepEqual(page.model, { providerID: "openrouter", modelID: "qwen/qwen3.8-27b:free", variant: "high" })
+  while (true) {
+    pageGroups.push(page.messages)
+    if (!page.before) break
+    page = await loader.page(sessionID, { limit: 2, before: page.before })
+  }
+  const pages = pageGroups.reverse().flat()
+  assert.deepEqual(pages.map((message) => message.info.id), full.map((message) => message.info.id),
+    "paged history must retain the same branch while traversing the skipped empty cancellation")
+  assert.equal(pages.find((message) => message.info.id === "cancel-partial").info.error, undefined)
+  assert.deepEqual(pages.find((message) => message.info.id === "failure").info.error, full[4].info.error)
+})
+
 test("PI journal rename appends the same session_info record PI list/resume uses", async () => {
   const { root, sessionID, file } = await fixture()
   const loader = createPiHistoryLoader(root)
@@ -189,6 +359,56 @@ test("PI journal rename appends the same session_info record PI list/resume uses
   assert.equal(renamed.type, "session_info")
   assert.equal(renamed.name, "Renamed from Harness Remote")
   assert.equal(renamed.parentId, "n1")
+})
+
+test("PI live paging never unions a partial ACP answer with an already flushed journal answer", async () => {
+  const sessionID = "pi-live-progress"
+  const envelope = (id, role, text) => ({
+    info: { id, role, sessionID, time: { created: Date.now() } },
+    parts: [{ id: `${id}:text`, messageID: id, type: "text", text }]
+  })
+  let persisted = []
+  const history = async () => persisted
+  history.authoritativeHistory = true
+  let finishTurn
+  class StreamingPi extends EventEmitter {
+    async start() {}
+    async listSessions() { return [{ sessionId: sessionID, cwd: "/sandbox" }] }
+    async request(method) {
+      if (method === "session/load") return {}
+      if (method === "session/prompt") return new Promise((resolve) => { finishTurn = resolve })
+      throw new Error(`Unexpected method ${method}`)
+    }
+    chunk(text) {
+      this.emit("notification", { method: "session/update", params: { sessionId: sessionID,
+        update: { sessionUpdate: "agent_message_chunk", messageId: "acp-live", content: { type: "text", text } } } })
+    }
+  }
+  const acp = new StreamingPi()
+  const service = new AcpService(acp, { historyLoader: history })
+  await service.prompt(sessionID, "Test the response")
+  acp.chunk("PI-FREE")
+  persisted = [
+    envelope("journal-user", "user", "Test the response"),
+    envelope("journal-assistant", "assistant", "PI-FREE-ROUTER-UI-VERIFIED")
+  ]
+  const streamed = await service.messagePage(sessionID)
+  assert.deepEqual(visible(streamed.messages), [
+    { role: "user", text: "Test the response" },
+    { role: "assistant", text: "PI-FREE" }
+  ])
+  acp.chunk("-ROUTER-UI-VERIFIED")
+  const completed = await service.messagePage(sessionID)
+  assert.deepEqual(visible(completed.messages), [
+    { role: "user", text: "Test the response" },
+    { role: "assistant", text: "PI-FREE-ROUTER-UI-VERIFIED" }
+  ])
+  assert.equal(completed.messages[1].info.id, "acp-live")
+  finishTurn({ stopReason: "end_turn" })
+  await new Promise((resolve) => setImmediate(resolve))
+  const journal = await service.messagePage(sessionID)
+  assert.deepEqual(visible(journal.messages), visible(persisted))
+  assert.equal(journal.messages[1].info.id, "journal-assistant")
 })
 
 class StrictPiAcp extends EventEmitter {
