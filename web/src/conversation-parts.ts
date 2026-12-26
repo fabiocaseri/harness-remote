@@ -47,8 +47,9 @@ export function groupConversationParts(parts: MessagePart[], options: Conversati
 
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
+    const finalText = part.type === "text" && part.final === true
     const workingText = part.type === "text" && lastActivity >= 0 && index < lastActivity
-    const kind = options.forceActivity || isConversationActivityPart(part) || workingText ? "activity" : "content"
+    const kind = !finalText && (options.forceActivity || isConversationActivityPart(part) || workingText) ? "activity" : "content"
     const previous = groups[groups.length - 1]
 
     if (previous?.kind === kind) {
@@ -62,17 +63,4 @@ export function groupConversationParts(parts: MessagePart[], options: Conversati
   }
 
   return groups
-}
-
-export function activityLabel(group: Extract<ConversationPartGroup, { kind: "activity" }>): string {
-  const toolCount = group.parts.filter((part) => part.type === "tool").length
-  const hasReasoning = group.parts.some((part) => part.type === "reasoning")
-  const hasWorkingNotes = group.parts.some((part) => part.type === "text")
-  const detail = [
-    toolCount ? `${toolCount} tool${toolCount === 1 ? "" : "s"}` : "",
-    hasReasoning ? "reasoning" : "",
-    hasWorkingNotes ? "working notes" : ""
-  ].filter(Boolean).join(" · ")
-
-  return detail ? `Activity · ${detail}` : "Activity"
 }

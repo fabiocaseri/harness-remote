@@ -153,8 +153,7 @@ function fakeDaemon(fixture) {
 }
 
 function preview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -240,7 +239,8 @@ async function assertSessionFirstHome(page, mobile) {
     await sessionsButton.waitFor({ state: "visible" })
     assert.equal(await sessionsButton.getAttribute("aria-current"), "page", "Sessions must be the mobile product entry")
   } else {
-    await sessions.getByText("Sessions", { exact: true }).first().waitFor({ state: "visible" })
+    // The rail no longer carries a "Sessions" heading; its home surface is the desktop entry marker.
+    await sessions.locator(".hr-native-home").first().waitFor({ state: "visible" })
   }
   await noOverflow(page, mobile ? "Session-first mobile home" : "Session-first desktop home")
 }
@@ -254,7 +254,7 @@ async function assertConfiguredMachines(page, label) {
 
 async function newSessionAudit(page, label) {
   await page.getByRole("button", { name: "New Session" }).click()
-  const group = page.getByRole("group", { name: "Create native Session" })
+  const group = page.getByRole("dialog", { name: "Create native Session" })
   await group.waitFor({ state: "visible" })
 
   // New Session is machine-scoped: one machine is chosen first and the Projects and agents offered
@@ -273,7 +273,8 @@ async function newSessionAudit(page, label) {
 
   assert.equal(await machine.locator("option").count(), 2, `${label}: New Session must offer every configured machine`)
   assert.equal(await project.locator("option").count(), 1, `${label}: New Session must expose the selected machine's Projects`)
-  assert.ok(await agent.locator("option").count() >= 2, `${label}: New Session must expose the machine's native create agents`)
+  // Classic lists agents in a select; Mahurley shows them as a radiogroup of logos.
+  assert.ok(await agent.locator('option, [role="radio"]').count() >= 2,`${label}: New Session must expose the machine's native create agents`)
   await title.fill("Session-first UI audit")
   assert.equal(await create.isDisabled(), false, `${label}: a valid Project and agent must enable Create Session`)
   await noOverflow(page, `${label} New Session`)
@@ -283,7 +284,7 @@ async function newSessionAudit(page, label) {
 }
 
 async function runMobile(browser) {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1 })
   const page = await context.newPage()
   await seed(page)
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
@@ -303,8 +304,8 @@ async function runMobile(browser) {
   await page.locator(".hr-mobile-nav").getByRole("button", { name: /Settings/ }).click()
   const settings = page.locator(".hr-session-settings-page")
   await settings.waitFor({ state: "visible" })
-  assert.equal(await settings.locator("select").nth(0).locator("option").count(), 3, "mobile Settings must expose system, light and dark themes")
-  assert.ok(await settings.locator("select").nth(1).locator("option").count() >= 4, "mobile Settings must expose every supported language")
+  assert.equal(await settings.locator('label[data-icon="theme"] select option').count(), 3, "mobile Settings must expose system, light and dark themes")
+  assert.ok(await settings.locator('label[data-icon="language"] select option').count() >= 4, "mobile Settings must expose every supported language")
   await shot(page, "portrait-settings")
   await noOverflow(page, "portrait Settings")
   await page.locator(".hr-mobile-nav").getByRole("button", { name: /Sessions/ }).click()
@@ -321,7 +322,7 @@ async function runMobile(browser) {
 }
 
 async function runDesktop(browser) {
-  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   await seed(page)
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
@@ -335,8 +336,8 @@ async function runDesktop(browser) {
   const settings = page.locator(".hr-session-settings-page")
   await settings.waitFor({ state: "visible" })
   await insideViewport(page, settings, "desktop Settings")
-  assert.equal(await settings.locator("select").nth(0).locator("option").count(), 3, "desktop Settings must expose system, light and dark themes")
-  assert.ok(await settings.locator("select").nth(1).locator("option").count() >= 4, "desktop Settings must expose every supported language")
+  assert.equal(await settings.locator('label[data-icon="theme"] select option').count(), 3, "desktop Settings must expose system, light and dark themes")
+  assert.ok(await settings.locator('label[data-icon="language"] select option').count() >= 4, "desktop Settings must expose every supported language")
   await shot(page, "desktop-settings")
   await settings.locator("header button").click()
   await settings.waitFor({ state: "hidden" })

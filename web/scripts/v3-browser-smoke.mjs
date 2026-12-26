@@ -176,8 +176,7 @@ async function waitForHttp(url, timeoutMs = 30_000) {
 }
 
 function startPreview() {
-  const executable = process.platform === "win32" ? "npm.cmd" : "npm"
-  const child = spawn(executable, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  const child = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -247,7 +246,9 @@ async function assertSessionFirstHome(page, mobile) {
     await sessionsButton.waitFor({ state: "visible" })
     assert.equal(await sessionsButton.getAttribute("aria-current"), "page", "Sessions must be the mobile product entry")
   } else {
-    await sessions.getByText("Sessions", { exact: true }).first().waitFor({ state: "visible" })
+    // The rail header is the stable desktop entry marker: its tabs/search only appear once a
+    // Session is known, while this home surface is present during startup too.
+    await sessions.locator(".hr-native-home").first().waitFor({ state: "visible" })
   }
   await assertNoDocumentOverflow(page, mobile ? "Session-first mobile home" : "Session-first desktop home")
 }
@@ -265,7 +266,7 @@ async function assertMobileHome(page, label) {
   await assertNoDocumentOverflow(page, label)
 }
 async function assertStartupFeedback(browser) {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1, locale: "en-US" })
   const page = await context.newPage()
   await page.route(/http:\/\/127\.0\.0\.1:440[12]\/v1\/machine/, async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 1_200))
@@ -293,7 +294,8 @@ async function runMobileAudit(browser) {
     viewport: { width: 390, height: 844 },
     isMobile: true,
     hasTouch: true,
-    deviceScaleFactor: 1
+    deviceScaleFactor: 1,
+    locale: "en-US"
   })
   const page = await context.newPage()
   await page.addInitScript(({ key, fixtures, user, password }) => {
@@ -306,13 +308,14 @@ async function runMobileAudit(browser) {
   }, { key: STORAGE_KEY, fixtures, user: AUTH_USER, password: AUTH_PASSWORD })
 
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
+  assert.equal(await page.locator("html").getAttribute("data-skin"), "compact", "portrait should use Mahurley by default")
   await assertMobileHome(page, "portrait")
 
   await page.locator(".hr-mobile-nav").getByRole("button", { name: /Settings/ }).click()
   const settings = page.locator(".hr-session-settings-page")
   await settings.waitFor({ state: "visible" })
-  assert.equal(await settings.locator("select").nth(0).locator("option").count(), 3, "portrait Settings theme choices regressed")
-  assert.ok(await settings.locator("select").nth(1).locator("option").count() >= 4, "portrait Settings language choices regressed")
+  assert.equal(await settings.locator('label[data-icon="theme"] select option').count(), 3, "portrait Settings theme choices regressed")
+  assert.ok(await settings.locator('label[data-icon="language"] select option').count() >= 4, "portrait Settings language choices regressed")
   await boundingBoxInside(page, ".hr-session-settings-page", "portrait Settings page")
   await assertNoDocumentOverflow(page, "portrait Settings page")
   await page.locator(".hr-mobile-nav").getByRole("button", { name: /Sessions/ }).click()
@@ -332,7 +335,7 @@ async function runMobileAudit(browser) {
 }
 
 async function runDesktopAudit(browser) {
-  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1, locale: "en-US" })
   const page = await context.newPage()
   await page.addInitScript(({ key, fixtures, user, password }) => {
     localStorage.setItem(key, JSON.stringify(fixtures.map((fixture) => ({
@@ -356,8 +359,8 @@ async function runDesktopAudit(browser) {
   const settings = page.locator(".hr-session-settings-page")
   await settings.waitFor({ state: "visible" })
   await boundingBoxInside(page, ".hr-session-settings-page", "desktop Settings")
-  assert.equal(await settings.locator("select").nth(0).locator("option").count(), 3, "desktop Settings theme choices regressed")
-  assert.ok(await settings.locator("select").nth(1).locator("option").count() >= 4, "desktop Settings language choices regressed")
+  assert.equal(await settings.locator('label[data-icon="theme"] select option').count(), 3, "desktop Settings theme choices regressed")
+  assert.ok(await settings.locator('label[data-icon="language"] select option').count() >= 4, "desktop Settings language choices regressed")
   await settings.locator("header button").click()
   await settings.waitFor({ state: "hidden" })
 
