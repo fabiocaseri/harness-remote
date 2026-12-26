@@ -48,6 +48,12 @@ function isSuppressedAbort(message) {
  * its replies. The two abort reasons OMP's own renderers suppress are suppressed here too: showing
  * them turned every Stop into a red "Interrupted by user" banner in the reopened transcript.
  */
+/** A Stop by the user, as opposed to OMP's silent internal abort. Shown as a neutral interruption. */
+function isUserInterrupt(message) {
+  const errorId = Number.isInteger(message?.errorId) ? message.errorId : 0
+  return (errorId & ERROR_FLAG_USER_INTERRUPT) !== 0 || message?.errorMessage === USER_INTERRUPT_LABEL
+}
+
 function messageError(message) {
   if (isSuppressedAbort(message)) return undefined
   const detail = typeof message?.errorMessage === "string" ? message.errorMessage.trim() : ""
@@ -163,7 +169,8 @@ function branchMessages(branch, sessionID) {
 
     const parts = contentParts(message.content, messageID)
     const error = role === "assistant" ? messageError(message) : undefined
-    if (parts.length === 0 && !error) continue
+    const interrupted = role === "assistant" && isUserInterrupt(message)
+    if (parts.length === 0 && !error && !interrupted) continue
     for (const part of parts) {
       if (part.type === "tool") {
         part.state.time = { start: created }
@@ -176,7 +183,8 @@ function branchMessages(branch, sessionID) {
         role,
         sessionID,
         time: { created },
-        ...(error ? { error } : {})
+        ...(error ? { error } : {}),
+        ...(interrupted ? { interrupted: true } : {})
       },
       parts
     })
@@ -308,6 +316,22 @@ function resolveBranch(journal, activeSessionLeaf) {
  * miss - and long enough that opening many Sessions in a row does not walk the tree once each.
  */
 const OMP_SESSION_LISTING_TTL_MS = 1_000
+
+/**
+ * OMP heads generated and `/rename` titles with a card, `<icon> <CODE>: <title>` (`🧪 FLAKY: Fix
+ * flaky tests`, setting `title.icons`), for terminals that index panes by it. The code is picked by
+ * a title model even for a name the user typed, and the icon is often a Nerd Font glyph no phone or
+ * browser font has, so the app shows the title the card heads. Same rule as OMP's `splitCardTitle`:
+ * the icon is 1-8 non-ASCII characters, so `Fix: the parser` stays whole.
+ */
+const TITLE_CARD = /^(\S+) [A-Z0-9]{1,6}: (\S.*)$/u
+
+export function withoutTitleCard(title) {
+  const card = typeof title === "string" ? TITLE_CARD.exec(title) : null
+  if (!card) return title
+  const icon = [...card[1]]
+  return icon.length <= 8 && icon.every((char) => char.charCodeAt(0) >= 0x80) ? card[2] : title
+}
 
 export function createOmpHistoryLoader(sessionRoot = path.join(homedir(), ".omp", "agent", "sessions")) {
   const sessionFiles = new Map()
