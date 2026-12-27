@@ -365,8 +365,7 @@ function startFakeDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -400,6 +399,8 @@ function stopServer(server) {
 
 async function seed(page) {
   await page.addInitScript(({ key, port, machineID }) => {
+    // These smokes open Session rows directly; Classic keeps Projects expanded.
+    localStorage.setItem("harness-remote.skin", "classic")
     localStorage.setItem(key, JSON.stringify([{
       id: machineID,
       name: "OpenCode regression machine",
@@ -416,8 +417,8 @@ async function seed(page) {
 
 async function openPrimary(page) {
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible" })
-  const primaryButton = page.getByRole("button", { name: new RegExp(`Open ${PRIMARY_TITLE}`) })
-  const olderButton = page.getByRole("button", { name: new RegExp(`Open ${OLDER_TITLE}`) })
+  const primaryButton = page.getByRole("button", { name: new RegExp(`Open ${PRIMARY_TITLE}`) }).first()
+  const olderButton = page.getByRole("button", { name: new RegExp(`Open ${OLDER_TITLE}`) }).first()
   await primaryButton.waitFor({ state: "visible", timeout: 5_000 })
   await olderButton.waitFor({ state: "visible", timeout: 5_000 })
 
@@ -483,21 +484,21 @@ async function assertCompletionAndModel(page, text, reasoning, final, label) {
   // session.status idle happens before this answer is durable and no final message.updated follows.
   // The Session remains mounted throughout: the answer and Ready state must appear without navigation.
   await page.getByText(final, { exact: true }).waitFor({ state: "visible", timeout: 3_000 })
-  await page.locator(".tdw-conversation-state.ready").waitFor({ state: "attached", timeout: 3_000 })
+  await page.locator(".tdw-conversation-state.ready:visible").waitFor({ state: "visible", timeout: 3_000 })
   assert.equal(await page.getByText(text, { exact: true }).count(), 1, `${label}: prompt rendered more than once`)
   assert.equal(await page.getByText(final, { exact: true }).count(), 1, `${label}: final response rendered more than once`)
   assert.equal(promptBodies.length, before + 1, `${label}: one user Send must dispatch exactly one native prompt`)
 
   // Reasoning text is intentionally collapsed by the mature renderer. Verify it exists in the same
   // activity group without changing the renderer's visibility semantics.
-  const activity = page.locator(".uw-activity-group").last()
-  await activity.locator("summary").click()
+  const activity = page.locator(".hr-activity").last()
+  await activity.locator(".hr-activity-toggle").click()
   await page.getByText(reasoning, { exact: true }).waitFor({ state: "visible", timeout: 1_000 })
 }
 
 async function runScenario(browser, viewport, label) {
   resetState()
-  const context = await browser.newContext({ viewport, hasTouch: viewport.width < 600 })
+  const context = await browser.newContext({ locale: "en-US", viewport, hasTouch: viewport.width < 600 })
   const page = await context.newPage()
   await seed(page)
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
@@ -509,7 +510,7 @@ async function runScenario(browser, viewport, label) {
   await page.reload({ waitUntil: "domcontentloaded" })
   await openPrimary(page)
   await page.getByText(FINAL, { exact: true }).waitFor({ state: "visible", timeout: 2_000 })
-  await page.locator(".tdw-conversation-state.ready").waitFor({ state: "attached", timeout: 2_000 })
+  await page.locator(".tdw-conversation-state.ready:visible").waitFor({ state: "visible", timeout: 2_000 })
   assert.equal(await page.getByText(PROMPT, { exact: true }).count(), 1, `${label}: reopen duplicated first prompt`)
   assert.equal(await page.getByText(FINAL, { exact: true }).count(), 1, `${label}: reopen duplicated first final`)
 

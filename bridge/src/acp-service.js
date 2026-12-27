@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import path from "node:path"
-import { selectableAcpModelValue } from "./agent-model-catalog.js"
-import { TranscriptCache } from "./transcript-cache.js"
+import { modeConfigOption, sessionModeState } from "./acp-session-modes.js"
+import { selectableAcpModelValue, modelConfigOptionFromSessionResponse, modelValueIsExcluded, normalizedAcpModelCandidates, splitAcpModelValue, splitInlineAcpModelVariant } from "./agent-model-catalog.js"
+import { partWeight, TranscriptCache, transcriptWeight } from "./transcript-cache.js"
+import { stripAmbientContext } from "./ambient-context.js"
 import {
   listExtensionActions,
   loadExtensionActionState,
@@ -24,6 +27,62 @@ export function sameDirectory(left, right) {
   }
   return normalize(left) === normalize(right)
 }
+
+function missingAcpSession(error) {
+  if (error?.code === "session_unavailable") return true
+  const message = error instanceof Error ? error.message : String(error ?? "")
+  return /\bsession\b.{0,180}\b(not found|unknown|unavailable|does not exist|no longer exists)\b/i.test(message)
+}
+
+/** Resolves when `promise` settles, either way, or after `ms`, whichever comes first. */
+function settleWithin(promise, ms) {
+  let timer
+  return Promise.race([promise.catch(() => {}), new Promise((resolve) => { timer = setTimeout(resolve, ms) })])
+    .finally(() => clearTimeout(timer))
+}
+
+/**
+ * The adapter method that takes new input while a turn is running. Codex's official adapter
+ * documents `_session/steering` as "delivers a steering prompt to the session: injects it into the
+ * live turn when there is one, otherwise starts a new turn", and responding `{outcome:
+ * "injected"}` or `{outcome: "startedNewTurn"}` resolves that request. A plain `session/prompt`
+ * sent while a turn is running is not a supported alternative: it replaces the session's tracked
+ * active prompt, which can make the adapter interrupt the late-started turn it was still holding.
+ */
+const STEERING_METHOD = "_session/steering"
+// How long a new turn waits for the agent to answer the session/prompt of a turn that was stopped
+// or timed out. Bounded so an agent that never answers cannot block the session for good.
+const PREVIOUS_TURN_WAIT_MS = 30_000
+
+const MID_TURN_PROMPT_POLICIES = new Set(["queue", "steer"])
+
+/** A prompt that opens with a slash is a harness command, and those must run as their own turn. */
+const SLASH_PROMPT = /^\/[^\s/]/
+
+/**
+ * An adopted steering turn made the adapter itself start a turn without a session/prompt response
+ * this bridge could await, so only its own stream proves it ended. Settle it after this much
+ * streamed silence; the same generation guard `#settleTurn` applies to normal turns also lets a
+ * later session/prompt or Stop supersede the sweep.
+ */
+const STEER_ADOPT_SETTLE_IDLE_MS = 90_000
+const STEER_ADOPT_SWEEP_INTERVAL_MS = 10_000
+
+/**
+ * Claude Code wakes its model on its own when a background command, subagent or monitor finishes,
+ * and the adapter streams that turn with no session/prompt behind it. Such a turn is adopted the
+ * same way as a steering turn, but settles sooner: it is usually a short report. A tool call it
+ * still has running holds it open, up to the hard cap.
+ */
+const AGENT_TURN_SETTLE_IDLE_MS = 30_000
+const AGENT_TURN_RUNNING_TOOL_CAP_MS = 10 * 60_000
+const PI_DETACHED_TURN_QUIET_CAP_MS = 5 * 60_000
+/**
+ * Zero-drain adapters deliver the tail of a turn just after its session/prompt response. Output
+ * that close to the end still belongs to the turn that ended, not to one the agent started.
+ */
+const AGENT_TURN_GRACE_MS = 2_000
+
 function sessionView(session, status = "idle", title = session.title, external = false) {
   return {
     id: session.sessionId,
@@ -42,7 +101,7 @@ function sessionView(session, status = "idle", title = session.title, external =
  * turn is the natural delimiter, so those adjacent envelopes are one visible reply. Keeping them
  * separate breaks Markdown whenever a marker or word straddles two updates.
  */
-function mergeFragmentedPiSnapshot(messages) {
+export function mergeFragmentedPiSnapshot(messages) {
   const merged = []
   for (const message of messages) {
     const previous = merged.at(-1)
@@ -54,14 +113,20 @@ function mergeFragmentedPiSnapshot(messages) {
       && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(message.info.id)
       && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(previous.info.id)
     ) {
+      // Build a new envelope; never write into the ones passed in. Callers hand over objects owned by
+      // caches - the DeepSeek history loader serves the very same message objects to every later read,
+      // including the page the app shows. Appending this text into the cached first message made every
+      // following page carry the reply twice: once inside that message and once in its own.
+      const parts = [...(previous.parts ?? [])]
       for (const part of message.parts ?? []) {
-        const lastPart = previous.parts.at(-1)
+        const lastPart = parts.at(-1)
         if (lastPart?.type === part?.type && typeof lastPart.text === "string" && typeof part.text === "string") {
-          lastPart.text += part.text
+          parts[parts.length - 1] = { ...lastPart, text: lastPart.text + part.text }
         } else {
-          previous.parts.push(part)
+          parts.push(part)
         }
       }
+      merged[merged.length - 1] = { ...previous, parts }
       continue
     }
     merged.push(message)
@@ -83,6 +148,133 @@ function messageSignature(message) {
   return `${message?.info?.role ?? ""}\u0000${visibleMessageText(message)}${error}`
 }
 
+/**
+ * Keep replayed creation times in transcript order.
+ *
+ * A replay mixes two clocks: messages this bridge already knew keep their recorded time, while
+ * the ones ACP replays without a timestamp are stamped with the moment of the reload. Clients order
+ * turns by that time, so a user-role message first seen on replay — Claude Code's interruption
+ * marker, written mid-turn and never streamed live — moved past every later prompt and appeared at
+ * the bottom of a Session that had finished normally. Walking backward, a message may not claim the
+ * time of the message after it or a later one; known times are never moved forward. A moved time is
+ * strictly earlier, because clients break equal times by id, which says nothing about order.
+ */
+export function chronologicalReplay(messages) {
+  let ceiling = Number.POSITIVE_INFINITY
+  const ordered = new Array(messages.length)
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    const created = Number(message?.info?.time?.created)
+    if (!Number.isFinite(created) || created <= 0) {
+      ordered[index] = message
+      continue
+    }
+    if (created >= ceiling) {
+      ceiling -= 1
+      ordered[index] = { ...message, info: { ...message.info, time: { ...message.info.time, created: ceiling } } }
+      continue
+    }
+    ordered[index] = message
+    ceiling = created
+  }
+  return ordered
+}
+
+// A text-less message is the same one only by its first tool call, never by rank.
+function replayIdentity(message) {
+  if (visibleMessageText(message) || message?.info?.error?.message) return messageSignature(message)
+  const call = message?.parts?.find((part) => part?.type === "tool" && part.callID)?.callID
+  return call ? `${messageSignature(message)}\u0000${call}` : undefined
+}
+
+function authoritativeReplay(previous, replayed) {
+  // ACP replay can omit timestamps and mint fresh ids. Retain known identities for unchanged
+  // occurrences, while the native replay alone decides content, membership and order.
+  const priorBySignature = new Map()
+  for (const message of previous) {
+    const signature = replayIdentity(message)
+    if (signature === undefined) continue
+    const matches = priorBySignature.get(signature) ?? []
+    matches.push(message)
+    priorBySignature.set(signature, matches)
+  }
+  return replayed.map((message) => {
+    const prior = priorBySignature.get(replayIdentity(message))?.shift()
+    if (!prior) return message
+    return {
+      ...message,
+      // A live Stop is recorded only here; a harness that journals no interruption must not erase it.
+      info: { ...message.info, id: prior.info.id, time: prior.info.time, ...(prior.info.interrupted ? { interrupted: true } : {}) },
+      parts: message.parts.map((part) => ({ ...part, ...(part.messageID ? { messageID: prior.info.id } : {}) }))
+    }
+  })
+}
+
+/**
+ * The adapter's own exit text carries an exit code and the last lines of its stderr, which mean
+ * nothing to someone reading the transcript. Say what happened and what to do; keep the code.
+ */
+export function turnFailureMessage(error) {
+  const raw = typeof error?.message === "string" ? error.message : String(error ?? "")
+  const exited = /^ACP adapter exited \(([^)]*)\)/.exec(raw)
+  if (exited) {
+    return `The coding agent stopped unexpectedly during this turn (exit ${exited[1]}), so the turn was interrupted. Send a message to continue.`
+  }
+  return raw
+}
+
+/**
+ * A turn the bridge saw fail is recorded only here: when the adapter process dies mid-turn, the
+ * harness journal holds the prompt and whatever streamed before, never the failure. Its replay then
+ * read as a turn that simply ended, and the Session went quietly idle with no reply and no reason.
+ * Re-attach each bridge-recorded failure to its turn in the replay, unless the replay already
+ * reports an error for that turn.
+ */
+function carryTurnFailures(previous, replayed) {
+  const failures = []
+  let promptIdentity
+  let promptOccurrence = 0
+  const seenPrompts = new Map()
+  for (const message of previous) {
+    if (message?.info?.role === "user") {
+      promptIdentity = messageSignature(message)
+      promptOccurrence = (seenPrompts.get(promptIdentity) ?? 0) + 1
+      seenPrompts.set(promptIdentity, promptOccurrence)
+      continue
+    }
+    if (message?.info?.role === "assistant" && message.info.error?.name === "HarnessTurnError" && promptIdentity !== undefined) {
+      failures.push({ promptIdentity, promptOccurrence, error: message.info.error, prior: message })
+    }
+  }
+  if (!failures.length) return replayed
+  const result = [...replayed]
+  for (const failure of failures) {
+    let occurrence = 0
+    let promptIndex = -1
+    for (let index = 0; index < result.length; index += 1) {
+      if (result[index]?.info?.role !== "user" || messageSignature(result[index]) !== failure.promptIdentity) continue
+      occurrence += 1
+      if (occurrence === failure.promptOccurrence) {
+        promptIndex = index
+        break
+      }
+    }
+    if (promptIndex < 0) continue
+    let end = promptIndex + 1
+    while (end < result.length && result[end]?.info?.role !== "user") end += 1
+    const turn = result.slice(promptIndex + 1, end)
+    if (turn.some((message) => message?.info?.error?.message)) continue
+    const lastAssistant = turn.findLastIndex((message) => message?.info?.role === "assistant")
+    if (lastAssistant >= 0) {
+      const index = promptIndex + 1 + lastAssistant
+      result[index] = { ...result[index], info: { ...result[index].info, error: failure.error } }
+    } else {
+      result.splice(end, 0, { info: { ...failure.prior.info }, parts: [] })
+    }
+  }
+  return result
+}
+
 function isConsecutiveAssistantDuplicate(previous, next) {
   if (previous?.info?.role !== "assistant" || next?.info?.role !== "assistant") return false
   if (messageSignature(previous) !== messageSignature(next)) return false
@@ -96,9 +288,10 @@ function isConsecutiveAssistantDuplicate(previous, next) {
 }
 
 function healPoisonedSnapshot(messages) {
-  if (!Array.isArray(messages) || messages.length < 2) return messages
+  if (!Array.isArray(messages) || !messages.length) return messages
   const healed = []
   for (const message of messages) {
+    if (isHarnessInjectedMessage(message)) continue
     const previous = healed.at(-1)
     if (previous && isConsecutiveAssistantDuplicate(previous, message)) continue
     healed.push(message)
@@ -204,6 +397,22 @@ function transientFailureTurnMessages(cached, failureIDs) {
     for (let index = start; index <= failureIndex; index += 1) indexes.add(index)
   }
   return cached.filter((_message, index) => indexes.has(index))
+}
+
+// PI executes slash commands before it writes a user message. The journal may never contain
+// the command itself, even when its extension starts another turn a little later.
+function withPiCommandAnchor(persisted, cached) {
+  const command = cached.findLast((message) => message.info?.role === "user" && !message.info.queued)
+  const text = command?.parts?.find((part) => part.type === "text")?.text
+  if (!text || !SLASH_PROMPT.test(text)) return persisted
+  const time = command.info.time?.created
+  const lastUser = persisted.findLast((message) => message.info?.role === "user")
+  if (!Number.isFinite(time) || (lastUser?.info.time?.created ?? 0) >= time) return persisted
+  if (lastUser?.parts?.some((part) => part.text === text) && time - lastUser.info.time.created < 2_000) return persisted
+  const index = persisted.findIndex((message) => (message.info?.time?.created ?? 0) > time)
+  return index < 0
+    ? [...persisted, command]
+    : [...persisted.slice(0, index), command, ...persisted.slice(index)]
 }
 
 /** Exported for testing only. */
@@ -332,9 +541,95 @@ function mergeTodos(previous, replayed) {
  * quotes one while asking about it stays visible — which is exactly how this was reported.
  */
 const HARNESS_INJECTED_BLOCK = /^(?:\s*<(task-notification|system-reminder)>[\s\S]*?<\/\1>\s*)+$/
+/**
+ * Claude Code delivers a subagent's report and a message from another session as a user-role entry:
+ * a fixed header, one `<agent-message>` or `<cross-session-message>` block, then its own paragraph
+ * telling the model the text carries no user authority (worded differently per kind, always ending
+ * "that's permission laundering."). Matched only in that exact shape, from the first character.
+ */
+const PEER_MESSAGE = /^\s*Another Claude session sent a message:\s*<(cross-session-message|agent-message)(?:\s[^>]*)?>[\s\S]*<\/\1>(?:\s*[^<]*\bpermission laundering\.)?\s*$/
+/**
+ * Claude Code keeps the summary that replaces a compacted conversation as a user-role message too.
+ * It is context for the model, written by the harness, so it is not a turn of the person either.
+ */
+const COMPACTION_SUMMARY = /^\s*This session is being continued from a previous conversation that ran out of context\./
+
+/**
+ * Other text Claude Code journals as user-role meta entries, found by auditing real journals: the
+ * prompt it sends itself when a Session resumes, the note it adds after an attached image, and the
+ * body of a skill it loads. Each is matched in its exact generated shape only.
+ */
+const CLAUDE_META_TEXT = [
+  /^\s*Continue from where you left off\.\s*$/,
+  /^\s*\[Image: (?:source: [^\]\n]+|original \d+x\d+[^\]\n]*)\]\s*$/,
+  /^Base directory for this skill: [^\n]+\n/
+]
 
 export function isHarnessInjectedText(text) {
-  return HARNESS_INJECTED_BLOCK.test(text)
+  return typeof text === "string" && (
+    HARNESS_INJECTED_BLOCK.test(text)
+    || PEER_MESSAGE.test(text)
+    || COMPACTION_SUMMARY.test(text)
+    || CLAUDE_META_TEXT.some((pattern) => pattern.test(text))
+  )
+}
+
+/**
+ * When a Claude Code session resumes after its process ended mid-tool-call, Claude Code journals a
+ * synthetic assistant reply with this exact text (model `<synthetic>`). Nobody wrote it, and it
+ * answers nothing; shown, it reads as the agent declining to reply.
+ */
+const SYNTHETIC_NO_RESPONSE = /^\s*No response requested\.\s*$/
+
+export function isSyntheticAssistantText(text) {
+  return typeof text === "string" && SYNTHETIC_NO_RESPONSE.test(text)
+}
+
+function onlyTextOf(message) {
+  const parts = Array.isArray(message?.parts) ? message.parts : []
+  if (!parts.length || parts.some((part) => part?.type !== "text")) return undefined
+  return parts.map((part) => part.text ?? "").join("")
+}
+
+/** A stored message that only carries harness bookkeeping, from a snapshot written before it was filtered. */
+function isHarnessInjectedMessage(message) {
+  const text = onlyTextOf(message)
+  if (text === undefined) return false
+  if (message?.info?.role === "user") return isHarnessInjectedText(text)
+  if (message?.info?.role === "assistant") return isSyntheticAssistantText(text) && !message?.info?.error
+  return false
+}
+
+/**
+ * Claude Code records a cancelled turn as a plain user-role marker: for a Stop, and for a message
+ * sent while a turn was running. Shown as is, it reads as text the user typed. It is a fact about the
+ * turn before it, so the transcript carries it as `info.interrupted` on that turn's reply instead -
+ * the same flag a live Stop and the OMP/PI journal aborts produce. Matched exactly, so a message that
+ * quotes the marker stays an ordinary message.
+ */
+const INTERRUPTION_MARKER = /^\s*\[Request interrupted by user(?: for tool use)?\]\s*$/
+
+export function isInterruptionMarker(text) {
+  return INTERRUPTION_MARKER.test(text)
+}
+
+/** Flag the reply of the newest turn as interrupted, adding an empty reply when it had none yet. */
+export function markLatestTurnInterrupted(messages, sessionID, created = Date.now()) {
+  let lastUser = -1
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.info?.role === "user") {
+      lastUser = index
+      break
+    }
+  }
+  if (lastUser < 0) return false
+  for (let index = messages.length - 1; index > lastUser; index -= 1) {
+    if (messages[index]?.info?.role !== "assistant") continue
+    messages[index] = { ...messages[index], info: { ...messages[index].info, interrupted: true } }
+    return true
+  }
+  messages.push({ info: { id: randomUUID(), role: "assistant", sessionID, time: { created }, interrupted: true }, parts: [] })
+  return true
 }
 
 /** The two tool-call states that mean "still running" on the wire and in the transcript. */
@@ -388,6 +683,7 @@ function commandInfoList(commands) {
 export class AcpService {
   #acp
   #sessions = new Map()
+  #permissions = new Map()
   // Bounds come from TranscriptCache: the 24MB weight budget governs, and the entry cap only stops
   // unbounded growth from many tiny transcripts. Pinning 8 here re-introduced the Session-first
   // thrash the default exists to avoid.
@@ -402,7 +698,13 @@ export class AcpService {
       this.#loaded.delete(sessionID)
       this.#restoredSnapshots.delete(sessionID)
       this.#todos.delete(sessionID)
-      this.#configOptions.delete(sessionID)
+      // Evicting a transcript does not close the harness Session: its modes and options are still
+      // what the harness holds. Dropping them made the app's mode read answer "unknown" until the
+      // transcript was read again, so the Mode control flashed "Choose mode" on large Sessions.
+      if (!this.#acpOpenSessions.has(sessionID)) {
+        this.#configOptions.delete(sessionID)
+        this.#legacyModes.delete(sessionID)
+      }
       this.#commandCatalogs.delete(sessionID)
       for (const resolve of this.#commandCatalogWaiters.get(sessionID) ?? []) resolve()
       this.#commandCatalogWaiters.delete(sessionID)
@@ -412,7 +714,9 @@ export class AcpService {
       this.#transientFailureMessageIDs.delete(sessionID)
       this.#chunkMessageIDs.delete(`${sessionID}:user`)
       this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+      this.#chunkSourceIDs.delete(sessionID)
       this.#turnGenerations.delete(sessionID)
+      this.#turnSettledAt.delete(sessionID)
       this.#cancelledSessions.delete(sessionID)
       this.#promptedSessions.delete(sessionID)
       this.#queues.delete(sessionID)
@@ -423,6 +727,38 @@ export class AcpService {
   })
   #todos = new Map()
   #configOptions = new Map()
+  // ACP's older `modes` field, kept only for an adapter that advertises modes without a `mode`
+  // config option. Every adapter probed today sends both, and the config option wins.
+  #legacyModes = new Map()
+  // The mode the user picked here. A harness reopens an unloaded Session in its own default mode, so
+  // this is what is put back after an idle unload; it follows the harness when the harness itself
+  // switches (Claude Code leaving Plan), and it outlives unloads but not the Session. It is kept on
+  // disk with the harness's preferred mode (see #modeIndexPath), so it also outlives a restart.
+  #modeChoices = new Map()
+  // When each choice above was made, so a mode picked later in the harness itself can win over it.
+  #modeChoiceAt = new Map()
+  // The mode a Session last ran a turn in, read from the harness's own transcript (Claude Code):
+  // `(sessionID, cwd) => ({ modeId, at })`. A reopened Session goes back to it instead of the default.
+  #nativeModeReader
+  #clientPermissionModes
+  #clientPermissionModeOnly
+  #clientPermissionWithNativeModes
+  #clientPermissionDefaultMode
+  // A second, independent choice for harnesses that already advertise native workflow modes
+  // (OpenCode 2's Build/Plan, Claude Code's Plan, Codex's approvals). It governs only how the bridge
+  // answers ACP `session/request_permission`; it never replaces the harness's own mode.
+  #permissionChoices = new Map()
+  #preferredPermission
+  // The mode last picked in Harness Remote for any Session of this harness: what a new Session starts
+  // in, the way a harness's own default mode setting works.
+  #preferredMode
+  // The harness's modes and the one it reopens a Session in, as last seen on any of its Sessions:
+  // enough to say which mode a Session not opened yet will be in, without opening it.
+  #modeCatalog
+  #modeIndexLoaded = false
+  #modeIndexLoading
+  #modeIndexWrite = Promise.resolve()
+  #modelSwitchMethods = new Map()
   #commandCatalogs = new Map()
   #commandCatalogWaiters = new Map()
   #actionStates = new Map()
@@ -438,21 +774,57 @@ export class AcpService {
   #acpOpenSessions = new Set()
   #promptAcknowledgements = new Map()
   #titles = new Map()
+  /** A name a busy Session was given, handed to the harness once the Session is idle. */
+  #pendingNativeNames = new Map()
+  #titleIndexLoaded = false
+  #titleIndexLoading
+  #titleIndexWrite = Promise.resolve()
   #deletedSessions = new Set()
-  #deletedSessionIndexLoaded = false
+  #deletedSessionIndexLoading
   #deletedSessionIndexWrite = Promise.resolve()
   #queues = new Map()
   #active = new Set()
+  #piNativeActivity = new Set()
+  // The agent's session/prompt request per session, kept past Stop and timeouts: agents such as
+  // opencode accept one prompt per session, so the next turn waits for the previous one to settle.
+  #promptsInFlight = new Map()
+  // The generation of a turn whose session/prompt is held back by #promptsInFlight, per session.
+  #turnsWaitingForPrevious = new Map()
   #listeners = new Set()
   #turnGenerations = new Map()
+  // Turns the adapter runs without a session/prompt this bridge awaits: a steering prompt it started
+  // as a turn of its own (see `#steerPrompt`), or a turn the agent started itself (see
+  // `#adoptAgentTurn`). Only their own stream going silent ends them.
+  #adoptedTurns = new Map()
+  #adoptedTurnSweep
+  #turnSettledAt = new Map()
+  #agentTurnSettleIdleMs
+  #agentTurnGraceMs
+  #promptGates = new Map()
+  #midTurnPrompt
   #cancelledSessions = new Set()
   #promptedSessions = new Set()
   #chunkMessageIDs = new Map()
+  // Native Sessions hold a harness process (and, for Claude Code, its MCP servers) for as long as
+  // the adapter keeps them open. Track when each one was last touched so idle ones can be closed
+  // and reopened transparently on the next prompt.
+  #lastActivity = new Map()
+  #lastPrompt = new Map()
+  #idleUnloadMs = 0
+  #maxLoadedSessions = 0
+  #canUnloadIdleSession
+  #closeNativeSessionOnDelete = false
+  #idleUnloadSweepMs
+  #lifecycleTimer
+  #sweepTail = Promise.resolve()
+  #unloading = new Map()
+  #unloads = 0
+  #unloadFailures = 0
   // PI's journal is authoritative, but a provider rejection can be emitted by ACP before the journal
   // has flushed its terminal assistant error. These ids keep only that short-lived bridge copy alive.
   #transientFailureMessageIDs = new Map()
   #snapshotDirectory
-  #restoredSnapshots = new Set()
+  #restoredSnapshots = new Map()
   #dirtySnapshots = new Set()
   #dirtyStart = new Map()
   #snapshotWrites = new Map()
@@ -462,12 +834,38 @@ export class AcpService {
   #replaySettleMs
   #promptSettleMs
   #preferListedTitles
+  #listedTitle
   #nativeRenameCommand
   #journalPageWhileOwned
+  #replayAuthoritative
+  #replayUserChunksAreMessages
+  #refreshSessionListOnRead
   #modelVariantConfigIDs
+  #modelVariantDefaultValues
+  #modelProviderID
+  #excludedModelValuePrefixes
+  #inlineModelVariantValues
+  #modelProviderOrder
+  #requireAssistantResponse
+  #requireExistingDirectory
+  #recoverMissingSessionOnPrompt
+  #assistantMessageIDsSeparateReplies
+  // The adapter's own message id behind the text most recently streamed into each live reply.
+  #chunkSourceIDs = new Map()
+  #turnResponseObserved = new Set()
+  #fallbackModelCatalog
+  #fallbackModelSelectionMethod
+  #fallbackModelCommand
+  #modelCommandReplies = new Map()
+  #fallbackModelSelections = new Map()
   constructor(acp, {
     snapshotDirectory,
     historyLoader,
+    nativeModeReader,
+    clientPermissionModes = false,
+    clientPermissionModeOnly = false,
+    clientPermissionWithNativeModes = false,
+    clientPermissionDefaultMode = "ask",
     preserveListedTimestamps = false,
     reloadOnHistoryRefresh = true,
     replaySettleMs = 0,
@@ -477,6 +875,8 @@ export class AcpService {
     // permanent Activity spinner.
     promptSettleMs = 0,
     preferListedTitles = false,
+    /** Turns a title from the harness's listing into the one the app shows (OMP drops its title card). */
+    listedTitle,
     nativeRenameCommand,
     /**
      * Whether a paged read of a Session this bridge owns may still be answered from the harness's
@@ -490,27 +890,335 @@ export class AcpService {
      * replies - which is what made a second turn look blank until the conversation was reopened.
      */
     journalPageWhileOwned = true,
+    /** A complete native ACP replay replaces cached partial turns rather than merging them. */
+    replayAuthoritative = false,
+    /** Copilot 1.0.97 replays one complete user message per notification, without message ids. */
+    replayUserChunksAreMessages = false,
+    /** Project-scoped indexes are paged separately; reads can use Sessions already observed there. */
+    refreshSessionListOnRead = true,
     /**
      * Config-option ids this harness uses for the reasoning variant that belongs to a model.
      * Only used to report the Session's current selection; a variant is still applied against an
      * id the running adapter actually advertised.
      */
     modelVariantConfigIDs = [],
-    actionProviders = []
+    modelVariantDefaultValues = [],
+    modelProviderID,
+    excludedModelValuePrefixes = [],
+    inlineModelVariantValues = [],
+    modelProviderOrder = [],
+    requireAssistantResponse = false,
+    requireExistingDirectory = false,
+    recoverMissingSessionOnPrompt = false,
+    /**
+     * Whether a change of the adapter's `messageId` between live assistant chunks starts a new reply
+     * paragraph. Claude stamps every chunk with the API message it belongs to, so a change marks a
+     * reply that follows another with no tool call between them - the reply a resumed turn sends
+     * after the one that said it would wait. PI mints a new id per fragment, so it must not opt in.
+     */
+    assistantMessageIDsSeparateReplies = false,
+    /** Transport policy for a prompt that arrives while a turn is still running. */
+    midTurnPrompt = "queue",
+    /** Streamed silence after which a turn the agent started on its own is settled. */
+    agentTurnSettleIdleMs = AGENT_TURN_SETTLE_IDLE_MS,
+    /** How long after a turn ends its adapter's output still counts as that turn's tail. */
+    agentTurnGraceMs = AGENT_TURN_GRACE_MS,
+    fallbackModelCatalog,
+    fallbackModelSelectionMethod,
+    fallbackModelCommand,
+    actionProviders = [],
+    /**
+     * Close a native Session that has been idle for this long. `0` disables idle unloading.
+     *
+     * The close is only background resource management: the transcript stays in the snapshot cache
+     * and the next prompt or read loads the Session again through the harness. A harness whose
+     * background work is not observable must supply `canUnloadIdleSession`, which is consulted
+     * before every close; without it idle unloading stays disabled.
+     */
+    idleUnloadMs = 0,
+    /** Keep at most this many native Sessions open, closing the least recently used idle ones. */
+    maxLoadedSessions = 0,
+    /** Return true only when the harness itself reports no work still running for the Session. */
+    canUnloadIdleSession,
+    /** A deleted Session releases its native adapter process, while keeping its disk transcript. */
+    closeNativeSessionOnDelete = false,
+    /** How often the idle/LRU sweep runs. Defaults to a minute, bounded to the configured idle time. */
+    idleUnloadSweepMs
   } = {}) {
     this.#acp = acp
     this.#snapshotDirectory = snapshotDirectory
     this.#historyLoader = historyLoader
+    this.#nativeModeReader = typeof nativeModeReader === "function" ? nativeModeReader : undefined
+    this.#clientPermissionModes = clientPermissionModes === true
+    this.#clientPermissionModeOnly = clientPermissionModeOnly === true
+    this.#clientPermissionWithNativeModes = clientPermissionWithNativeModes === true
+    this.#clientPermissionDefaultMode = clientPermissionDefaultMode === "auto" ? "auto" : "ask"
     this.#preserveListedTimestamps = preserveListedTimestamps
     this.#reloadOnHistoryRefresh = reloadOnHistoryRefresh
     this.#replaySettleMs = replaySettleMs
     this.#promptSettleMs = promptSettleMs
     this.#preferListedTitles = preferListedTitles
+    this.#listedTitle = typeof listedTitle === "function" ? listedTitle : undefined
     this.#nativeRenameCommand = nativeRenameCommand
     this.#journalPageWhileOwned = journalPageWhileOwned
+    this.#replayAuthoritative = replayAuthoritative
+    this.#replayUserChunksAreMessages = replayUserChunksAreMessages
+    this.#refreshSessionListOnRead = refreshSessionListOnRead
     this.#modelVariantConfigIDs = modelVariantConfigIDs
+    this.#modelVariantDefaultValues = modelVariantDefaultValues
+    this.#modelProviderID = modelProviderID
+    this.#excludedModelValuePrefixes = excludedModelValuePrefixes
+    this.#inlineModelVariantValues = inlineModelVariantValues
+    this.#modelProviderOrder = modelProviderOrder
+    this.#requireAssistantResponse = requireAssistantResponse
+    this.#requireExistingDirectory = requireExistingDirectory
+    this.#recoverMissingSessionOnPrompt = recoverMissingSessionOnPrompt
+    this.#assistantMessageIDsSeparateReplies = assistantMessageIDsSeparateReplies
+    this.#midTurnPrompt = MID_TURN_PROMPT_POLICIES.has(midTurnPrompt) ? midTurnPrompt : "queue"
+    this.#agentTurnSettleIdleMs = agentTurnSettleIdleMs
+    this.#agentTurnGraceMs = agentTurnGraceMs
+    this.#fallbackModelCatalog = fallbackModelCatalog
+    this.#fallbackModelSelectionMethod = fallbackModelSelectionMethod
+    this.#fallbackModelCommand = fallbackModelCommand
     this.#actionProviders = actionProviders
+    this.#idleUnloadMs = Number.isFinite(idleUnloadMs) && idleUnloadMs > 0 ? idleUnloadMs : 0
+    this.#maxLoadedSessions = Number.isInteger(maxLoadedSessions) && maxLoadedSessions > 0 ? maxLoadedSessions : 0
+    // Closing a Session whose background work we cannot observe would kill work the user meant to
+    // keep running, so both policies are inert unless the harness supplies that evidence.
+    this.#canUnloadIdleSession = typeof canUnloadIdleSession === "function" ? canUnloadIdleSession : undefined
+    this.#closeNativeSessionOnDelete = closeNativeSessionOnDelete === true
+    if (!this.#canUnloadIdleSession) {
+      this.#idleUnloadMs = 0
+      this.#maxLoadedSessions = 0
+    }
+    this.#idleUnloadSweepMs = Number.isFinite(idleUnloadSweepMs) && idleUnloadSweepMs > 0
+      ? idleUnloadSweepMs
+      : Math.max(1_000, Math.min(60_000, this.#idleUnloadMs || 30_000))
+    if (this.#idleUnloadMs > 0 || this.#maxLoadedSessions > 0) this.#startLifecycleSweep()
     acp.on("notification", (notification) => this.#handleNotification(notification))
+    acp.on("permission-request", (request) => this.#recordPermissionRequest(request))
+    acp.on("sessions-closed", (sessionIDs) => this.#forgetOpenSessions(sessionIDs))
+    // An adapter that exits takes every Session it had open with it. Still counting them as loaded
+    // sent the next prompt to a process that had never seen the Session, and the reload that its
+    // "Session not found" then forced ran in the middle of that turn.
+    acp.on?.("exit", () => this.#forgetOpenSessions([...this.#acpOpenSessions, ...this.#loaded]))
+  }
+
+  #forgetOpenSessions(sessionIDs) {
+    for (const sessionID of sessionIDs) {
+      if (this.#piNativeActivity.delete(sessionID)) {
+        const adopted = this.#adoptedTurns.get(sessionID)
+        if (adopted) {
+          this.#discardAdoptedTurn(sessionID)
+          void this.#settleTurn(sessionID, adopted.generation)
+        }
+      }
+      this.#loaded.delete(sessionID)
+      this.#acpOpenSessions.delete(sessionID)
+      this.#configOptions.delete(sessionID)
+      this.#legacyModes.delete(sessionID)
+      this.#clearPermissions(sessionID)
+    }
+  }
+
+  /** A closed or stopped Session cannot leave an actionable approval behind. */
+  #clearPermissions(sessionID, { cancel = false } = {}) {
+    let cleared = 0
+    for (const [requestID, permission] of this.#permissions) {
+      if (permission.sessionID !== sessionID) continue
+      this.#permissions.delete(requestID)
+      cleared += 1
+      this.#emit("permission.replied", sessionID)
+    }
+    if (!cleared || !cancel) return
+    try {
+      // Stop while the native adapter is waiting: cancel the request so the agent is not left
+      // blocked on an approval the user can no longer see or act on.
+      void Promise.resolve(this.#acp.cancelPermissions?.(sessionID)).catch(() => undefined)
+    } catch {}
+  }
+
+  #recordPermissionRequest(request) {
+    const sessionID = request?.params?.sessionId
+    if (typeof sessionID !== "string" || !sessionID) return
+    const toolCall = request.params.toolCall
+    const rawInput = toolCall?.rawInput
+    const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput : {}
+    const metadata = {}
+    for (const key of ["command", "cwd", "workdir", "workingDirectory"]) {
+      if (typeof input[key] === "string" && input[key].trim()) metadata[key] = input[key]
+    }
+    // An edit permission has no shell command. Preserve only the explicit native tool kind and
+    // target path so the approval card can say "file" instead of claiming a command is missing.
+    if (typeof toolCall?.kind === "string" && toolCall.kind.trim()) metadata.toolKind = toolCall.kind.trim()
+    if (typeof toolCall?.name === "string" && toolCall.name.trim()) metadata.toolName = toolCall.name.trim()
+    const explicitPath = ["path", "filePath", "file_path", "filename"]
+      .find((key) => typeof input[key] === "string" && input[key].trim())
+    const locationPath = Array.isArray(toolCall?.locations)
+      ? toolCall.locations.find((location) => typeof location?.path === "string" && location.path.trim())?.path
+      : undefined
+    if (explicitPath) metadata.path = input[explicitPath]
+    else if (locationPath) metadata.path = locationPath
+    const options = Array.isArray(request.params.options) ? request.params.options : []
+    metadata.availableReplies = [
+      ...(options.some((option) => option?.kind === "allow_once" && ["string", "number"].includes(typeof option.optionId)) ? ["once"] : []),
+      ...(options.some((option) => option?.kind === "allow_always" && ["string", "number"].includes(typeof option.optionId)) ? ["always"] : []),
+      "reject"
+    ]
+    const directory = this.#sessions.get(sessionID)?.cwd
+    const id = `acp-${randomUUID()}`
+    this.#permissions.set(id, {
+      id,
+      sessionID,
+      directory,
+      rpcID: request.id,
+      permission: typeof toolCall?.title === "string" && toolCall.title.trim() ? toolCall.title : "Tool permission requested",
+      patterns: [],
+      metadata,
+      always: [],
+      ...(typeof toolCall?.toolCallId === "string" ? { tool: { messageID: "", callID: toolCall.toolCallId } } : {})
+    })
+    this.#emit("permission.asked", sessionID)
+  }
+
+  permissions(directory) {
+    return [...this.#permissions.values()]
+      .filter((permission) => !directory || !permission.directory || sameDirectory(permission.directory, directory))
+      .map(({ rpcID, directory: _directory, ...permission }) => permission)
+  }
+
+  async replyPermission(requestID, reply, directory) {
+    const permission = this.#permissions.get(requestID)
+    if (!permission || (directory && permission.directory && !sameDirectory(permission.directory, directory))) return false
+    if (!permission.metadata.availableReplies.includes(reply)) throw new Error(`Permission reply ${reply} is not offered by the harness`)
+    await this.#acp.replyPermission(permission.sessionID, permission.rpcID, reply)
+    this.#permissions.delete(requestID)
+    this.#emit("permission.replied", permission.sessionID)
+    return true
+  }
+
+  /** Stop the idle/LRU sweep. The adapter close path owns the native Sessions themselves. */
+  dispose() {
+    if (this.#lifecycleTimer) clearInterval(this.#lifecycleTimer)
+    this.#lifecycleTimer = undefined
+  }
+
+  #startLifecycleSweep() {
+    if (this.#lifecycleTimer) return
+    this.#lifecycleTimer = setInterval(() => {
+      void this.sweepIdleSessions().catch(() => {})
+    }, this.#idleUnloadSweepMs)
+    // Resource management must never be the reason a CLI process stays alive.
+    this.#lifecycleTimer.unref?.()
+  }
+
+  #touchSession(sessionID, at = Date.now()) {
+    if (!sessionID) return
+    const previous = this.#lastActivity.get(sessionID) ?? 0
+    if (at > previous) this.#lastActivity.set(sessionID, at)
+  }
+
+  /**
+   * Close native Sessions that are safe to reopen later.
+   *
+   * Idle time alone is not enough: a harness may still be running a background shell, subagent or
+   * monitor after its last visible turn. `canUnloadIdleSession` is the harness-specific proof that
+   * nothing is in flight, and the service refuses the close without it. The configured cap is
+   * therefore a soft cap: when every open Session is busy or unproven, it is exceeded rather than
+   * killing work.
+   */
+  sweepIdleSessions(options = {}) {
+    const sweep = this.#sweepTail.then(() => this.#sweepIdleSessions(options))
+    this.#sweepTail = sweep.catch(() => {})
+    return sweep
+  }
+
+  async #sweepIdleSessions({ now = Date.now(), protect = [] } = {}) {
+    if (!this.#canUnloadIdleSession) return []
+    // Ordering data is only meaningful for Sessions the adapter still holds; deleting one or
+    // reading a Session that was never loaded must not grow this map for the process lifetime.
+    for (const sessionID of this.#lastActivity.keys()) {
+      if (!this.#acpOpenSessions.has(sessionID)) this.#lastActivity.delete(sessionID)
+    }
+    const protectedSessions = new Set(protect)
+    const closed = []
+    const candidates = () => [...this.#acpOpenSessions]
+      .filter((sessionID) => !protectedSessions.has(sessionID))
+      .map((sessionID) => ({ sessionID, lastActivity: this.#lastActivity.get(sessionID) ?? now }))
+      .sort((left, right) => left.lastActivity - right.lastActivity)
+
+    if (this.#idleUnloadMs > 0) {
+      for (const { sessionID, lastActivity } of candidates()) {
+        if (now - lastActivity < this.#idleUnloadMs) break
+        if (await this.#unloadSession(sessionID)) closed.push(sessionID)
+      }
+    }
+    if (this.#maxLoadedSessions > 0) {
+      for (const { sessionID } of candidates()) {
+        if (this.#acpOpenSessions.size <= this.#maxLoadedSessions) break
+        if (await this.#unloadSession(sessionID)) closed.push(sessionID)
+      }
+    }
+    return closed
+  }
+
+  #enforceLoadedSessionLimit(protect) {
+    if (!this.#maxLoadedSessions || this.#acpOpenSessions.size <= this.#maxLoadedSessions) return
+    void this.sweepIdleSessions({ protect: protect ? [protect] : [] }).catch(() => {})
+  }
+
+  /**
+   * Whether anything is using a native Session right now. Re-checked after the asynchronous idle
+   * guard, because a prompt can arrive while the harness is being asked whether the Session is free.
+   */
+  #sessionHasWork(sessionID) {
+    if (this.#isBusy(sessionID)) return true
+    if (this.#loads.has(sessionID) || this.#replaying.has(sessionID) || this.#promptGates.has(sessionID)) return true
+    const pending = this.#acp.diagnostics?.()?.pendingRequests
+    return Array.isArray(pending) && pending.some((request) => request?.sessionID === sessionID)
+  }
+
+  async #unloadSession(sessionID) {
+    if (this.#unloading.has(sessionID)) return false
+    if (!this.#acpOpenSessions.has(sessionID) && !this.#loaded.has(sessionID)) return false
+    if (this.#sessionHasWork(sessionID)) return false
+    // Register the close before its first await so a prompt that arrives meanwhile waits for it
+    // instead of talking to a Session the adapter is closing.
+    const operation = this.#closeIdleSession(sessionID)
+    this.#unloading.set(sessionID, operation)
+    try {
+      return await operation
+    } finally {
+      if (this.#unloading.get(sessionID) === operation) this.#unloading.delete(sessionID)
+    }
+  }
+
+  async #closeIdleSession(sessionID) {
+    let safe = false
+    try {
+      safe = Boolean(await this.#canUnloadIdleSession(sessionID))
+    } catch {
+      safe = false
+    }
+    if (!safe || this.#sessionHasWork(sessionID)) return false
+
+    if (this.#acpOpenSessions.has(sessionID)) {
+      try {
+        await this.#acp.request("session/close", { sessionId: sessionID })
+      } catch (error) {
+        // The adapter already forgot this Session (for example after its own process loss); there
+        // is nothing left to release, so dropping the bridge's bookkeeping is the correct outcome.
+        if (!/session not found/i.test(error?.message ?? "")) {
+          this.#unloadFailures += 1
+          return false
+        }
+      }
+    }
+    this.#forgetOpenSessions([sessionID])
+    this.#lastActivity.delete(sessionID)
+    this.#unloads += 1
+    this.#persistSnapshot(sessionID)
+    return true
   }
 
   subscribe(listener) {
@@ -526,6 +1234,14 @@ export class AcpService {
       inFlightLoads: this.#loads.size,
       snapshotWrites: this.#snapshotWrites.size,
       subscribers: this.#listeners.size,
+      openNativeSessions: this.#acpOpenSessions.size,
+      idleUnload: {
+        enabled: Boolean(this.#canUnloadIdleSession),
+        idleMs: this.#idleUnloadMs,
+        maxLoadedSessions: this.#maxLoadedSessions,
+        unloads: this.#unloads,
+        failures: this.#unloadFailures
+      },
       // How this harness resolves history. A loader that walks a session tree reports how often it
       // has had to, which is what makes "opening Sessions gets slower" measurable rather than felt.
       ...(this.#historyLoader?.diagnostics ? { history: this.#historyLoader.diagnostics() } : {})
@@ -534,6 +1250,7 @@ export class AcpService {
 
   async listSessions(directory) {
     await this.#restoreDeletedSessionIndex()
+    await this.#restoreTitleIndex()
     const sessions = await this.#refreshSessions()
     await Promise.all(sessions.map((session) => this.#restoreSnapshot(session.sessionId)))
     return sessions
@@ -573,6 +1290,10 @@ export class AcpService {
     })
   }
 
+  lastPromptAt(sessionID) {
+    return this.#lastPrompt.get(sessionID) ?? 0
+  }
+
   /**
    * Seed lightweight ACP listing metadata without restoring a transcript snapshot.
    *
@@ -586,17 +1307,19 @@ export class AcpService {
       const updatedAt = this.#preserveListedTimestamps && known?.updatedAt
         ? known.updatedAt
         : session.updatedAt ?? known?.updatedAt ?? new Date().toISOString()
-      const normalized = { ...session, updatedAt }
+      const normalized = { ...session, updatedAt, ...(this.#listedTitle ? { title: this.#listedTitle(session.title) } : {}) }
       this.#sessions.set(normalized.sessionId, normalized)
       return normalized
     })
   }
 
   async createSession({ directory, title, model }) {
+    await this.#restoreTitleIndex()
     await this.#acp.start()
     const result = await this.#acp.request("session/new", { cwd: directory, mcpServers: [] })
     this.#acpOpenSessions.add(result.sessionId)
-    this.#rememberConfigOptions(result.sessionId, result.configOptions)
+    this.#rememberSessionConfiguration(result.sessionId, result)
+    await this.#applyPreferredMode(result.sessionId)
     const session = {
       sessionId: result.sessionId,
       cwd: directory,
@@ -614,10 +1337,12 @@ export class AcpService {
     if (title) {
       this.#titles.set(session.sessionId, title)
       await this.#applyNativeSessionName(session.sessionId, title)
+      await this.#persistTitleIndex()
     }
     if (model) await this.setModel(session.sessionId, model)
     this.#emit("session.created", session.sessionId)
     this.#persistSnapshot(session.sessionId)
+    this.#enforceLoadedSessionLimit(session.sessionId)
     return sessionView(session, "idle", this.#titleFor(session.sessionId))
   }
 
@@ -634,6 +1359,7 @@ export class AcpService {
     if (this.#ownedSessions.has(sessionID) && !this.#adoptedSessions.has(sessionID)) return true
     if (this.#acpOpenSessions.has(sessionID) && !this.#adoptedSessions.has(sessionID)) {
       this.#ownedSessions.add(sessionID)
+      this.#touchSession(sessionID)
       this.#persistSnapshot(sessionID)
       return true
     }
@@ -671,8 +1397,13 @@ export class AcpService {
   }
 
   async renameSession(sessionID, title) {
+    await this.#restoreTitleIndex()
     const normalized = title.trim().replace(/\s+/g, " ")
     if (!normalized) throw new Error("A session title is required")
+    // A journal rename never reaches the ACP connection, so a cached Session page would
+    // still report the old title (and could miss a just-created Session entirely). This is
+    // an explicit user mutation, not a poll: read the listing fresh.
+    this.#acp.invalidateSessionList?.()
     await this.#requireSession(sessionID)
 
     if (typeof this.#historyLoader?.renameSession === "function") {
@@ -686,10 +1417,12 @@ export class AcpService {
       this.#ownedSessions.delete(sessionID)
       this.#adoptedSessions.delete(sessionID)
       this.#configOptions.delete(sessionID)
+      this.#legacyModes.delete(sessionID)
       this.#commandCatalogs.delete(sessionID)
       this.#actionStates.delete(sessionID)
       this.#authoritativeActionStates.delete(sessionID)
       this.#titles.delete(sessionID)
+      await this.#persistTitleIndex()
       await this.#refreshSessions()
       const session = this.#sessions.get(sessionID)
       if (!session) throw new Error("Harness session not found after rename")
@@ -703,9 +1436,9 @@ export class AcpService {
       )
     }
 
-    if (await this.#nativeRenameAvailable(sessionID)) {
-      await this.#sendNativeSessionName(sessionID, normalized)
+    if (await this.#nativeRenameAvailable(sessionID) && await this.#sendNativeSessionName(sessionID, normalized)) {
       this.#titles.delete(sessionID)
+      await this.#persistTitleIndex()
       await this.#refreshSessions()
       const session = this.#sessions.get(sessionID)
       if (!session) throw new Error("Harness session not found after rename")
@@ -720,6 +1453,7 @@ export class AcpService {
     }
 
     this.#titles.set(sessionID, normalized)
+    await this.#persistTitleIndex()
     this.#persistSnapshot(sessionID)
     this.#emit("session.updated", sessionID)
     return sessionView(
@@ -749,29 +1483,63 @@ export class AcpService {
   }
 
   /**
-   * Run the harness's rename command without letting it show up as a turn.
+   * Run the harness's rename command without letting it show up as a turn. Without a title it sends
+   * the pending name, if any. Returns false, sending nothing, while the Session is busy: the name is
+   * kept pending instead, because the command would run alongside the live turn, and restoring the
+   * transcript afterwards would discard what that turn streamed meanwhile.
    *
    * The command is delivered the only way a slash command can be, as a prompt, and the harness
    * answers it with a confirmation line. That line is not conversation, so the transcript and todos
    * are captured before and restored after; the session is marked active meanwhile so the harness's
-   * own output is not mistaken for unsolicited streaming.
+   * own output is not mistaken for unsolicited streaming. It holds the prompt gate, so a prompt sent
+   * meanwhile waits for it instead of being queued behind a turn that never settles; the pending
+   * name is read and written inside the gate too, so the newest rename always wins.
    */
-  async #sendNativeSessionName(sessionID, title) {
-    const messagesBefore = structuredClone(this.#messages.get(sessionID) ?? [])
-    const todosBefore = structuredClone(this.#todos.get(sessionID) ?? [])
-    const wasActive = this.#active.has(sessionID)
-    if (!wasActive) this.#active.add(sessionID)
+  #sendNativeSessionName(sessionID, title) {
+    return this.#serializePrompt(sessionID, async () => {
+      title ??= this.#pendingNativeNames.get(sessionID)
+      if (!title) return false
+      if (this.#isBusy(sessionID)) {
+        this.#pendingNativeNames.set(sessionID, title)
+        return false
+      }
+      this.#pendingNativeNames.delete(sessionID)
+      // A stopped or timed-out turn stays open in the agent until it answers; wait for that as a new
+      // turn does, so the command neither lands in that turn nor discards its last output.
+      const previous = this.#promptsInFlight.get(sessionID)
+      if (previous) await settleWithin(previous, PREVIOUS_TURN_WAIT_MS)
+      const messagesBefore = structuredClone(this.#messages.get(sessionID) ?? [])
+      const todosBefore = structuredClone(this.#todos.get(sessionID) ?? [])
+      this.#active.add(sessionID)
+      try {
+        await this.#acp.request("session/prompt", {
+          sessionId: sessionID,
+          prompt: [{ type: "text", text: `/${this.#nativeRenameCommand} ${title}` }]
+        }, 300_000)
+      } finally {
+        this.#active.delete(sessionID)
+        this.#messages.set(sessionID, messagesBefore)
+        this.#todos.set(sessionID, todosBefore)
+        this.#chunkMessageIDs.delete(`${sessionID}:user`)
+        this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+      }
+      return true
+    })
+  }
+
+  /** Hand a busy Session's new name to the harness now that its turn is over. */
+  async #applyPendingNativeName(sessionID) {
+    if (!this.#pendingNativeNames.has(sessionID)) return
     try {
-      await this.#acp.request("session/prompt", {
-        sessionId: sessionID,
-        prompt: [{ type: "text", text: `/${this.#nativeRenameCommand} ${title}` }]
-      }, 300_000)
-    } finally {
-      if (!wasActive) this.#active.delete(sessionID)
-      this.#messages.set(sessionID, messagesBefore)
-      this.#todos.set(sessionID, todosBefore)
-      this.#chunkMessageIDs.delete(`${sessionID}:user`)
-      this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+      // Still busy (a queued prompt started): the name stays pending for the next settle.
+      if (!await this.#sendNativeSessionName(sessionID)) return
+      this.#titles.delete(sessionID)
+      await this.#persistTitleIndex()
+      await this.#refreshSessions()
+      this.#persistSnapshot(sessionID)
+      this.#emit("session.updated", sessionID)
+    } catch {
+      // The harness refused it: the Session keeps the name stored here, as before the rename reached it.
     }
   }
 
@@ -784,9 +1552,10 @@ export class AcpService {
    */
   async #applyNativeSessionName(sessionID, title) {
     try {
-      if (!await this.#nativeRenameAvailable(sessionID)) return
-      await this.#sendNativeSessionName(sessionID, title)
+      // A busy Session keeps the name here until #applyPendingNativeName hands it over.
+      if (!await this.#nativeRenameAvailable(sessionID) || !await this.#sendNativeSessionName(sessionID, title)) return
       this.#titles.delete(sessionID)
+      await this.#persistTitleIndex()
       await this.#refreshSessions()
     } catch {
       this.#titles.set(sessionID, title)
@@ -794,11 +1563,14 @@ export class AcpService {
   }
 
   async deleteSession(sessionID) {
+    await this.#restoreTitleIndex()
     // A Session deleted by a pre-index Harness Remote may already carry deleted:true only in its
     // per-Session snapshot. Restoring that snapshot must migrate the tombstone into the lightweight
     // deletion index instead of failing before the index can be written. This keeps DELETE
     // idempotent across upgrades without issuing any new ACP request.
     await this.#restoreDeletedSessionIndex()
+    // Same rule as rename: an explicit delete reads membership fresh, never from a poll's cache.
+    this.#acp.invalidateSessionList?.()
     await this.#refreshSessions()
     await this.#restoreSnapshot(sessionID)
     if (this.#deletedSessions.has(sessionID)) {
@@ -807,13 +1579,41 @@ export class AcpService {
     }
     if (!this.#sessions.has(sessionID)) throw new Error("Harness session not found")
 
-    if (this.#isBusy(sessionID)) this.abort(sessionID)
-    this.#deletedSessions.add(sessionID)
+    if (this.#closeNativeSessionOnDelete && this.#acpOpenSessions.has(sessionID)) {
+      // Keep the Session visible if the adapter cannot release its process. Hiding it first would
+      // also remove it from idle sweeps, leaving a native process with no bridge owner.
+      this.#deletedSessions.add(sessionID)
+      try {
+        const unloading = this.#unloading.get(sessionID)
+        if (unloading) await unloading
+        if (this.#acpOpenSessions.has(sessionID)) {
+          const closing = this.#acp.request("session/close", { sessionId: sessionID })
+          this.#unloading.set(sessionID, closing)
+          try {
+            await closing
+          } catch (error) {
+            if (!/session not found/i.test(error?.message ?? "")) throw error
+          } finally {
+            if (this.#unloading.get(sessionID) === closing) this.#unloading.delete(sessionID)
+          }
+          this.#forgetOpenSessions([sessionID])
+        }
+      } catch (error) {
+        this.#deletedSessions.delete(sessionID)
+        throw error
+      }
+    } else {
+      if (this.#isBusy(sessionID)) this.abort(sessionID)
+      this.#deletedSessions.add(sessionID)
+    }
     await this.#persistDeletedSessionIndex()
     this.#messages.delete(sessionID)
     this.#todos.delete(sessionID)
     this.#titles.delete(sessionID)
+    await this.#persistTitleIndex()
     this.#configOptions.delete(sessionID)
+    this.#legacyModes.delete(sessionID)
+    if (this.#forgetModeChoice(sessionID)) await this.#persistModeIndex()
     this.#commandCatalogs.delete(sessionID)
     for (const resolve of this.#commandCatalogWaiters.get(sessionID) ?? []) resolve()
     this.#commandCatalogWaiters.delete(sessionID)
@@ -827,11 +1627,18 @@ export class AcpService {
     this.#chunkMessageIDs.delete(`${sessionID}:user`)
     this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
     this.#turnGenerations.delete(sessionID)
+    this.#turnSettledAt.delete(sessionID)
+    this.#chunkSourceIDs.delete(sessionID)
+    this.#discardAdoptedTurn(sessionID)
     this.#cancelledSessions.delete(sessionID)
     this.#promptedSessions.delete(sessionID)
     this.#queues.delete(sessionID)
     this.#active.delete(sessionID)
+    this.#piNativeActivity.delete(sessionID)
+    this.#pendingNativeNames.delete(sessionID)
     this.#acpOpenSessions.delete(sessionID)
+    this.#lastActivity.delete(sessionID)
+    this.#lastPrompt.delete(sessionID)
     this.#dirtySnapshots.delete(sessionID)
     this.#dirtyStart.delete(sessionID)
     this.#snapshotWriteStart.delete(sessionID)
@@ -840,8 +1647,9 @@ export class AcpService {
   }
 
   async messages(sessionID, refresh = false) {
-    await this.#refreshSessions()
+    if (this.#refreshSessionListOnRead || !this.#sessions.has(sessionID)) await this.#refreshSessions()
     await this.#restoreSnapshot(sessionID)
+    this.#touchSession(sessionID)
     if (this.#historyLoader?.authoritativeHistory) {
       try {
         const persistedMessages = mergeFragmentedPiSnapshot(await this.#historyLoader(sessionID))
@@ -869,13 +1677,19 @@ export class AcpService {
           cachedMessages,
           this.#transientFailureMessageIDs.get(sessionID)
         )
+        // A live PI turn already has a complete history seed plus its ACP stream. Its journal can
+        // publish the final answer before the remaining ACP chunks drain, under different ids.
+        // Unioning those sources makes both a partial and complete answer visible and can append
+        // later deltas onto the journal copy. Keep the stream alone until this turn settles.
         const messages = this.#isBusy(sessionID)
-          ? mergeFragmentedPiSnapshot(mergeExternalHistory(persistedMessages, cachedMessages))
+          ? cachedMessages
           // Idle normally means "journal only". The one exception is a live provider failure the
           // journal has not flushed yet; keep that exact failed turn until the persisted copy exists.
           : pendingFailureTurn.length
             ? mergeFragmentedPiSnapshot(mergeExternalHistory(persistedMessages, pendingFailureTurn))
-            : persistedMessages
+            : this.#historyLoader.preserveSlashCommandAnchor
+              ? withPiCommandAnchor(persistedMessages, cachedMessages)
+              : persistedMessages
         if (semanticHistorySignature(messages) !== semanticHistorySignature(cachedMessages)) {
           this.#resetActionsForSessionChange(sessionID)
         }
@@ -909,8 +1723,20 @@ export class AcpService {
           else pageOptions = { ...pageOptions, activeSessionLeaf: authoritativeState.activeSessionLeaf }
         }
         if (pageOptions) {
-          const page = await this.#historyLoader.page(sessionID, pageOptions)
-          if (page && Array.isArray(page.messages)) return page
+          let page = await this.#historyLoader.page(sessionID, pageOptions)
+          if (page && Array.isArray(page.messages)) {
+            if (!before && this.#historyLoader.preserveSlashCommandAnchor) {
+              const messages = withPiCommandAnchor(page.messages, this.#messages.get(sessionID) ?? [])
+              if (messages !== page.messages) page = { ...page, messages }
+            }
+            // Native exports can carry the same default-effort sentinel as ACP config options.
+            // Normalize both read paths before the UI restores a model for the next prompt.
+            if (this.#modelVariantDefaultValues.includes(page.model?.variant)) {
+              const { variant, ...model } = page.model
+              return { ...page, model }
+            }
+            return page
+          }
         }
       } catch {
         this.#emit("session.error", sessionID, { message: "Harness session history page could not be read" })
@@ -955,20 +1781,28 @@ export class AcpService {
    * provider reports nothing here rather than inventing one.
    */
   #configuredModelSelection(sessionID) {
-    if (this.#journalPageWhileOwned) return undefined
+    // A native journal, when present and used for paging, supplies its own model authority.
+    // Journal-less ACP providers such as OpenCode 2 must expose session/load's config model.
+    if (this.#historyLoader && this.#journalPageWhileOwned) return undefined
     const options = this.#configOptions.get(sessionID)
-    const current = options?.find((item) => item.id === "model")?.currentValue
-    if (typeof current !== "string") return undefined
-    const separator = current.indexOf("/")
-    if (separator <= 0 || separator === current.length - 1) return undefined
+    const option = options?.find((item) => item.id === "model")
+    const wireValue = option?.currentValue
+    const inline = splitInlineAcpModelVariant(wireValue, option, this.#inlineModelVariantValues)
+    const current = inline?.modelValue ?? wireValue
+    if (typeof current !== "string") return this.#fallbackModelSelections.get(sessionID)
+    // A native value may use `provider/model` or DeepSeek Harness's `provider::model`; both read as
+    // the same selection once split, and a bare id is presented under this backend's own name.
+    const { providerID, modelID } = splitAcpModelValue(current, this.#modelProviderID)
+    if (!modelID || (!providerID && !this.#modelProviderID)) return undefined
     // The reasoning variant belongs to the selection: reporting the model without it would let the
     // app carry the next turn on with the variant silently dropped.
-    const variant = this.#modelVariantConfigIDs
+    const selectedVariant = inline?.variant ?? this.#modelVariantConfigIDs
       .map((configId) => options?.find((item) => item.id === configId)?.currentValue)
       .find((value) => typeof value === "string" && value)
+    const variant = this.#modelVariantDefaultValues.includes(selectedVariant) ? undefined : selectedVariant
     return {
-      providerID: current.slice(0, separator),
-      modelID: current.slice(separator + 1),
+      providerID,
+      modelID,
       ...(variant ? { variant } : {})
     }
   }
@@ -985,7 +1819,7 @@ export class AcpService {
   }
 
   async todos(sessionID) {
-    await this.#refreshSessions()
+    if (this.#refreshSessionListOnRead || !this.#sessions.has(sessionID)) await this.#refreshSessions()
     await this.#restoreSnapshot(sessionID)
     if (this.#historyLoader && !this.#ownedSessions.has(sessionID)) return []
     await this.#load(sessionID)
@@ -995,7 +1829,312 @@ export class AcpService {
   async models(sessionID) {
     await this.#loadForConfigOptions(sessionID)
     const option = this.#configOptions.get(sessionID)?.find((item) => item.id === "model")
-    return option?.options?.map((candidate) => ({ ...candidate, currentValue: candidate.value === option.currentValue })) ?? []
+    if (!option && this.#fallbackModelCatalog) {
+      const selected = this.#fallbackModelSelections.get(sessionID)
+      const result = await this.#fallbackModelCatalog.list({ allowStale: false })
+      return result.models.map((model) => ({ ...model, value: model.modelID, name: model.modelName, currentValue: selected?.modelID === model.modelID }))
+    }
+    return normalizedAcpModelCandidates(option, this.#excludedModelValuePrefixes, this.#inlineModelVariantValues, this.#modelProviderOrder)
+  }
+
+  /**
+   * The Session's modes exactly as the harness advertised them, with the one it is in now.
+   *
+   * Reading is free by default: a Session this process has not opened yet reports `loaded: false`
+   * rather than being opened just because the app drew its composer, since opening must stay
+   * read-only. `load: true` is the app's explicit "the user opened the mode picker", and pays for
+   * the same open a model switch or a rename already pays for.
+   */
+  async modes(sessionID, { load = false } = {}) {
+    if (this.#clientPermissionModeOnly) {
+      await this.#restoreModeIndex()
+      return this.#clientPermissionModeState(sessionID)
+    }
+    if (this.#clientPermissionModes) await this.#restoreModeIndex()
+    // The app reads this on every reconcile tick, so the plain read only looks at what is already in
+    // memory; validating the Session would re-list the harness's Sessions on some profiles.
+    if (load) {
+      await this.#requireSession(sessionID)
+      await this.#withNativeSession(sessionID, () => this.#loadForConfigOptions(sessionID))
+    }
+    const loaded = this.#configOptions.has(sessionID) || this.#legacyModes.has(sessionID)
+    const state = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))
+    if (state) return {
+      loaded,
+      currentModeId: state.currentModeId,
+      modes: state.modes,
+      ...(this.#clientPermissionWithNativeModes ? { permission: this.#clientPermissionState(sessionID) } : {})
+    }
+    if ((loaded || this.#loaded.has(sessionID)) && this.#clientPermissionModes) {
+      return this.#clientPermissionModeState(sessionID)
+    }
+    if (!loaded) {
+      // Not opened yet: answer with the mode opening it would put it in, so the control shows the
+      // Session's mode instead of "Choose mode" until someone clicks it.
+      const predicted = await this.#predictedModes(sessionID)
+      if (predicted) return {
+        loaded,
+        ...predicted,
+        ...(this.#clientPermissionWithNativeModes ? { permission: this.#clientPermissionState(sessionID) } : {})
+      }
+    }
+    return { loaded, modes: [] }
+  }
+
+  #clientPermissionModeState(sessionID) {
+    return {
+      loaded: true,
+      currentModeId: this.#modeChoices.get(sessionID) ?? this.#clientPermissionDefaultMode,
+      modes: this.#permissionModeChoices()
+    }
+  }
+
+  #clientPermissionState(sessionID) {
+    return {
+      currentModeId: this.#permissionChoices.get(sessionID) ?? this.#clientPermissionDefaultMode,
+      modes: this.#permissionModeChoices()
+    }
+  }
+
+  #permissionModeChoices() {
+    return [
+      { id: "ask", name: "Ask", description: "Decide each permission request the harness sends" },
+      { id: "auto", name: "Auto approve", description: "Approve the harness's permission requests automatically", unrestricted: true }
+    ]
+  }
+
+  async #predictedModes(sessionID) {
+    await this.#restoreModeIndex()
+    const catalog = this.#modeCatalog
+    if (!catalog?.modes?.length) return undefined
+    const { choice } = await this.#modeToRestore(sessionID)
+    const offered = (modeID) => typeof modeID === "string" && catalog.modes.some((mode) => mode.id === modeID)
+    const currentModeId = offered(choice) ? choice : offered(catalog.defaultModeId) ? catalog.defaultModeId : undefined
+    return currentModeId ? { currentModeId, modes: catalog.modes } : undefined
+  }
+
+  /**
+   * Remember the harness's modes. Its default is learned only from a Session it has just created: a
+   * reopened one can report the mode its harness process already had it in (Claude Code keeps a
+   * Session it still holds in Bypass), which is not what a Session opens in.
+   */
+  async #rememberModeCatalog(state, { created = false } = {}) {
+    if (!state?.modes?.length) return
+    const defaultModeId = created && typeof state.currentModeId === "string" ? state.currentModeId : this.#modeCatalog?.defaultModeId
+    const catalog = { modes: state.modes, ...(defaultModeId ? { defaultModeId } : {}), createdDefault: true }
+    if (JSON.stringify(catalog) === JSON.stringify(this.#modeCatalog)) return
+    this.#modeCatalog = catalog
+    await this.#persistModeIndex()
+  }
+
+  /**
+   * The mode a Session is put in when opened. Whichever is newer wins: the mode picked here, or the
+   * one the last turn ran in, wherever it was sent from (the harness's own app included).
+   */
+  async #modeToRestore(sessionID) {
+    await this.#restoreModeIndex()
+    const stored = this.#modeChoices.get(sessionID)
+    const native = await this.#nativeMode(sessionID)
+    const fromHarness = Boolean(native && (!stored || native.at > (this.#modeChoiceAt.get(sessionID) ?? 0)))
+    return { choice: fromHarness ? native.modeId : stored, fromHarness }
+  }
+
+  /**
+   * Switch the Session to one of the modes its harness advertised. The harness applies it to the next
+   * tool call, including one in the running turn, so this is deliberately not queued behind a prompt.
+   */
+  async setMode(sessionID, modeID) {
+    if (typeof modeID !== "string" || !modeID) throw new Error("A mode id is required")
+    await this.#restoreModeIndex()
+    await this.#requireSession(sessionID)
+    if (this.#clientPermissionModeOnly) {
+      if (modeID !== "ask" && modeID !== "auto") throw new Error(`Harness mode is not available: ${modeID}`)
+      this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+      this.#chooseMode(sessionID, modeID)
+      this.#preferredMode = modeID
+      await this.#persistModeIndex()
+      this.#emit("session.updated", sessionID)
+      return this.modes(sessionID)
+    }
+    await this.#withNativeSession(sessionID, async () => {
+      await this.#loadForConfigOptions(sessionID)
+      const native = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))
+      if (!native && this.#clientPermissionModes) {
+        if (modeID !== "ask" && modeID !== "auto") throw new Error(`Harness mode is not available: ${modeID}`)
+        this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+      } else {
+        await this.#applyMode(sessionID, modeID)
+      }
+    })
+    this.#chooseMode(sessionID, modeID)
+    this.#preferredMode = modeID
+    await this.#persistModeIndex()
+    this.#emit("session.updated", sessionID)
+    return this.modes(sessionID)
+  }
+
+  /**
+   * Answer the harness's tool-permission requests for one Session. This is independent of the
+   * native mode: Build/Plan says which workflow the agent runs, while Ask/Auto says whether the
+   * bridge forwards each `session/request_permission` to the user or grants an advertised
+   * `allow_once` option itself.
+   */
+  async setPermissionMode(sessionID, modeID) {
+    if (!this.#clientPermissionWithNativeModes) throw new Error("This harness does not offer separate tool permission modes")
+    if (modeID !== "ask" && modeID !== "auto") throw new Error(`Permission mode is not available: ${modeID}`)
+    await this.#restoreModeIndex()
+    await this.#requireSession(sessionID)
+    this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+    this.#permissionChoices.set(sessionID, modeID)
+    this.#preferredPermission = modeID
+    await this.#persistModeIndex()
+    this.#emit("session.updated", sessionID)
+    // The Session may not have been opened for its native modes yet, so make sure the choice the
+    // caller just made is present even when the surrounding mode read is still empty.
+    return { ...(await this.modes(sessionID)), permission: this.#clientPermissionState(sessionID) }
+  }
+
+  async #applyMode(sessionID, modeID) {
+    const state = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))
+    if (!state) throw new Error("This harness does not offer session modes")
+    if (!state.modes.some((mode) => mode.id === modeID)) {
+      throw new Error(`Harness mode is not available: ${modeID} (this Session offers ${state.modes.map((mode) => mode.id).join(", ")})`)
+    }
+    if (state.currentModeId === modeID) return
+    if (state.configId) {
+      const changed = await this.#acp.request("session/set_config_option", { sessionId: sessionID, configId: state.configId, value: modeID })
+      if (Array.isArray(changed?.configOptions)) this.#rememberConfigOptions(sessionID, changed.configOptions)
+      const option = modeConfigOption(this.#configOptions.get(sessionID))
+      if (option) option.currentValue = modeID
+    } else {
+      await this.#acp.request("session/set_mode", { sessionId: sessionID, modeId: modeID })
+    }
+    const legacy = this.#legacyModes.get(sessionID)
+    if (legacy) legacy.currentModeId = modeID
+  }
+
+  /**
+   * A mode the harness switched to by itself - Claude Code leaving Plan once the plan is accepted -
+   * becomes the one to restore after an unload. A mode reported while the Session is still being
+   * opened is the harness's default for a reopened Session, not a choice, so it is ignored.
+   */
+  #followHarnessMode(sessionID) {
+    if (!this.#modeChoices.has(sessionID) || !this.#loaded.has(sessionID) || this.#replaying.has(sessionID)) return
+    const current = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))?.currentModeId
+    if (!current || this.#modeChoices.get(sessionID) === current) return
+    this.#chooseMode(sessionID, current)
+    void this.#persistModeIndex()
+  }
+
+  #chooseMode(sessionID, modeID, at = Date.now()) {
+    this.#modeChoices.set(sessionID, modeID)
+    this.#modeChoiceAt.set(sessionID, at)
+  }
+
+  #forgetModeChoice(sessionID) {
+    this.#modeChoiceAt.delete(sessionID)
+    return this.#modeChoices.delete(sessionID)
+  }
+
+  async #nativeMode(sessionID) {
+    if (!this.#nativeModeReader) return undefined
+    try {
+      const mode = await this.#nativeModeReader(sessionID, this.#sessions.get(sessionID)?.cwd)
+      return typeof mode?.modeId === "string" && mode.modeId ? mode : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * A new Session starts in the mode last picked for this harness. A preferred mode the harness no
+   * longer offers is left alone: the Session keeps the harness's own default.
+   */
+  async #applyPreferredMode(sessionID) {
+    await this.#restoreModeIndex()
+    if (this.#clientPermissionModeOnly) {
+      const modeID = this.#preferredMode === "ask" ? "ask" : "auto"
+      this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+      this.#chooseMode(sessionID, modeID)
+      await this.#persistModeIndex()
+      return
+    }
+    const created = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))
+    if (!created && this.#clientPermissionModes) {
+      const modeID = this.#preferredMode === "auto" || this.#preferredMode === "ask"
+        ? this.#preferredMode : this.#clientPermissionDefaultMode
+      this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+      this.#chooseMode(sessionID, modeID)
+      await this.#persistModeIndex()
+      return
+    }
+    await this.#rememberModeCatalog(created, { created: true })
+    await this.#applyPreferredPermission(sessionID)
+    const preferred = this.#preferredMode
+    if (!preferred) return
+    const state = created
+    if (!state?.modes.some((mode) => mode.id === preferred)) return
+    try {
+      await this.#applyMode(sessionID, preferred)
+      this.#chooseMode(sessionID, preferred)
+      await this.#persistModeIndex()
+    } catch {
+      // The Session is usable in the harness's default mode, which the app then shows.
+    }
+  }
+
+  /** A new Session follows the permission policy last picked for this harness. */
+  async #applyPreferredPermission(sessionID) {
+    if (!this.#clientPermissionWithNativeModes) return
+    const modeID = this.#preferredPermission === "auto" || this.#preferredPermission === "ask"
+      ? this.#preferredPermission
+      : this.#clientPermissionDefaultMode
+    this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+    this.#permissionChoices.set(sessionID, modeID)
+    await this.#persistModeIndex()
+  }
+
+  /** Put back the per-Session permission policy after the adapter reopened the Session. */
+  #restorePermissionChoice(sessionID) {
+    if (!this.#clientPermissionWithNativeModes) return
+    const modeID = this.#permissionChoices.get(sessionID) ?? this.#clientPermissionDefaultMode
+    this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+  }
+
+  /**
+   * Put back the mode the user picked after the harness reopened this Session in its own default.
+   * Without it, an idle Claude Code Session unloaded after half an hour silently went back to asking
+   * for every edit. A mode the harness no longer offers is dropped rather than retried forever.
+   */
+  async #restoreModeChoice(sessionID) {
+    // Loaded first: remembering the catalog writes the index, which must not drop stored choices.
+    await this.#restoreModeIndex()
+    if (this.#clientPermissionModeOnly) {
+      const modeID = this.#modeChoices.get(sessionID) ?? this.#clientPermissionDefaultMode
+      this.#acp.setPermissionMode(sessionID, modeID === "ask" ? "prompt" : "allow")
+      return
+    }
+    const state = sessionModeState(this.#configOptions.get(sessionID), this.#legacyModes.get(sessionID))
+    if (state) this.#restorePermissionChoice(sessionID)
+    if (!state && this.#clientPermissionModes) {
+      const modeID = this.#modeChoices.get(sessionID) ?? this.#clientPermissionDefaultMode
+      this.#acp.setPermissionMode(sessionID, modeID === "auto" ? "allow" : "prompt")
+      return
+    }
+    // Just reopened, so the harness reports its own default here.
+    await this.#rememberModeCatalog(state)
+    const { choice, fromHarness } = await this.#modeToRestore(sessionID)
+    if (!choice) return
+    if (!state || state.currentModeId === choice) return
+    if (!state.modes.some((mode) => mode.id === choice)) {
+      if (!fromHarness && this.#forgetModeChoice(sessionID)) void this.#persistModeIndex()
+      return
+    }
+    try {
+      await this.#applyMode(sessionID, choice)
+    } catch {
+      // The Session is open and usable in the harness's default mode; the app shows that mode.
+    }
   }
 
   async actions(sessionID) {
@@ -1013,6 +2152,14 @@ export class AcpService {
   async commands(sessionID) {
     if (sessionID) {
       if (!this.#commandCatalogs.has(sessionID)) {
+        // Commands only arrive with an ACP session/load, which replays a journal-backed transcript
+        // and can serialize or outright fail behind another writer. Opening a Session is a read:
+        // it must not be made to wait on a replay just so the slash menu can be populated. The
+        // catalog is harness-wide, so another open Session answers instead; the real catalog
+        // arrives with the first prompt that opens this one.
+        if (this.#historyLoader && this.#journalSeedsOwnedTranscript()) {
+          return commandInfoList([...this.#commandCatalogs.values()].at(-1) ?? [])
+        }
         await this.#load(sessionID, true, true)
         await this.#waitForCommandCatalog(sessionID)
       }
@@ -1041,7 +2188,15 @@ export class AcpService {
     })
   }
 
-  async invokeAction(sessionID, actionID) {
+  /**
+   * An action is a slash command sent as a turn of its own, so it holds the prompt gate: a prompt
+   * sent meanwhile waits for it rather than racing it, and one already starting makes it busy.
+   */
+  invokeAction(sessionID, actionID) {
+    return this.#serializePrompt(sessionID, () => this.#invokeAction(sessionID, actionID))
+  }
+
+  async #invokeAction(sessionID, actionID) {
     const available = await this.actions(sessionID)
     if (!available.some((action) => action.id === actionID)) throw new Error(`Harness action is not available: ${actionID}`)
     if (!available.some((action) => action.id === actionID && action.enabled)) throw new Error(`Harness action is disabled: ${actionID}`)
@@ -1051,6 +2206,9 @@ export class AcpService {
       actionID
     )
     if (!resolved) throw new Error(`Harness action is not available: ${actionID}`)
+    // Same as a rename: an agent still closing a stopped turn would receive the command inside it.
+    const previous = this.#promptsInFlight.get(sessionID)
+    if (previous) await settleWithin(previous, PREVIOUS_TURN_WAIT_MS)
 
     const beforeState = this.#authoritativeActionStates.get(sessionID)
     this.#ownedSessions.add(sessionID)
@@ -1139,36 +2297,104 @@ export class AcpService {
    * against a Session whose options have not been loaded yet.
    */
   async setModel(sessionID, model, variant) {
+    return this.#withNativeSession(sessionID, () => this.#applyModel(sessionID, model, variant))
+  }
+
+  async #applyModel(sessionID, model, variant) {
     await this.#loadForConfigOptions(sessionID)
     const option = this.#configOptions.get(sessionID)?.find((item) => item.id === "model")
+    if (!option && this.#fallbackModelCatalog && this.#fallbackModelSelectionMethod) {
+      if (variant?.value) throw new Error("This harness does not advertise per-session model variants")
+      const prefix = `${this.#modelProviderID}/`
+      const modelID = model.startsWith(prefix) ? model.slice(prefix.length) : model
+      const resolved = await this.#fallbackModelCatalog.resolve({ providerID: this.#modelProviderID, modelID })
+      if (this.#fallbackModelCommand) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(resolved.modelID)) throw new Error("Invalid native model identifier")
+        const commands = await this.commands(sessionID)
+        if (!commands.some((command) => command.name === this.#fallbackModelCommand)) {
+          throw new Error("The harness does not advertise its native model-selection command")
+        }
+        const reply = { chunks: [], configurationUpdated: false }
+        this.#modelCommandReplies.set(sessionID, reply)
+        try {
+          const result = await this.#acp.request("session/prompt", {
+            sessionId: sessionID,
+            prompt: [{ type: "text", text: `/${this.#fallbackModelCommand} ${resolved.modelID}` }]
+          })
+          const text = reply.chunks.join("").trim()
+          // Copilot sends an acknowledgement when changing models. An already selected model
+          // produces only config_option_update and end_turn, as observed with CLI 1.0.97.
+          const unchanged = !text && reply.configurationUpdated && result?.stopReason === "end_turn"
+          if (!/Model changed to:/i.test(text) && !unchanged) throw new Error(text || "The harness did not confirm the selected model")
+        } finally {
+          this.#modelCommandReplies.delete(sessionID)
+        }
+      } else {
+        await this.#acp.request(this.#fallbackModelSelectionMethod, { sessionId: sessionID, modelId: resolved.modelID })
+      }
+      // This is the last choice explicitly made in Harness Remote. Apply it again before each
+      // continuation because this ACP server does not report its native current model.
+      this.#fallbackModelSelections.set(sessionID, { providerID: resolved.providerID, modelID: resolved.modelID })
+      this.#persistSnapshot(sessionID)
+      return
+    }
     // The app addresses models as `provider/model` because that is what OpenCode's API does, but a
     // harness whose ids carry no provider — Claude Code's `sonnet`, `opus[1m]` — is shown under the
-    // backend's name to keep it consistent. Resolve against what the agent actually offered rather
-    // than trusting either spelling: exact first, then the part after the synthesised provider.
-    const separator = model.indexOf("/")
-    const providerID = separator > 0 ? model.slice(0, separator) : ""
-    const modelID = separator > 0 ? model.slice(separator + 1) : model
-    const value = option?.options?.find((candidate) => candidate.value === model)?.value
+    // backend's name to keep it consistent. DeepSeek Harness also separates provider and model with
+    // `::`, so split through the same helper the catalog uses instead of assuming one spelling.
+    // Resolve against what the agent actually offered rather than trusting any spelling: exact
+    // first, then the part after the synthesised provider.
+    const { providerID, modelID } = splitAcpModelValue(model, this.#modelProviderID)
+    // A bare native id is offered under this backend's name. When the service was created without
+    // one (the smoke harness), the provider the caller sent identifies it instead.
+    const fallbackProviderID = this.#modelProviderID ?? providerID
+    let value = option?.options?.find((candidate) => candidate.value === model)?.value
       ?? option?.options?.find((candidate) => candidate.value === modelID)?.value
-      ?? option?.options?.find((candidate) => selectableAcpModelValue(candidate.value, option, providerID) === modelID)?.value
+      ?? option?.options?.find((candidate) => {
+        if (typeof candidate?.value !== "string") return false
+        const parsed = splitAcpModelValue(
+          selectableAcpModelValue(candidate.value, option, providerID),
+          fallbackProviderID
+        )
+        return parsed.providerID === (providerID || fallbackProviderID) && parsed.modelID === modelID
+      })?.value
     if (!value) throw new Error(`Harness model is not available: ${model}`)
+    if (modelValueIsExcluded(value, this.#excludedModelValuePrefixes)) {
+      const error = new Error(`Harness model is unavailable: ${model}`)
+      error.code = "model_unavailable"
+      throw error
+    }
+    const inlineVariant = variant?.configId === "model" && this.#inlineModelVariantValues.length > 0
+    if (inlineVariant) {
+      const candidate = option.options.find((item) => item.value === variant.value || item.value === `${value}/${variant.value}`)
+      const selected = splitInlineAcpModelVariant(candidate?.value, option, this.#inlineModelVariantValues)
+      if (!selected || selected.modelValue !== value) {
+        const error = new Error(`Harness model variant is not available: ${variant.value}`)
+        error.code = "model_variant_unavailable"
+        throw error
+      }
+      value = selected.variantValue
+    }
     // Continuing on the model the Session already holds is not a model change. Sending it anyway
     // made every prompt mutate the Session's configuration, which a harness is entitled to journal
     // and to announce - so simply carrying on read as though the user had switched models.
     if (option?.currentValue === value) {
-      await this.#setModelVariant(sessionID, variant)
+      if (!inlineVariant) await this.#setModelVariant(sessionID, variant)
       return
     }
-    const changed = await this.#acp.request("session/set_config_option", { sessionId: sessionID, configId: "model", value })
+    const method = this.#modelSwitchMethods.get(sessionID) ?? "session/set_config_option"
+    const changed = await this.#acp.request(method, method === "session/set_model"
+      ? { sessionId: sessionID, modelId: value }
+      : { sessionId: sessionID, configId: "model", value })
     // Adopt the options the adapter reports for the model it now holds. A harness whose dependent
     // controls differ per model - PI advertises a different thinkingLevel range for each one, from a
     // single `off` up to `max` - otherwise leaves this Session describing the previous model, so the
     // variant about to be applied would be checked against the wrong set of values.
-    if (Array.isArray(changed?.configOptions)) this.#rememberConfigOptions(sessionID, changed.configOptions)
+    this.#rememberSessionConfiguration(sessionID, changed)
     const current = this.#configOptions.get(sessionID)?.find((item) => item.id === "model")
     if (current) current.currentValue = value
     else option.currentValue = value
-    await this.#setModelVariant(sessionID, variant)
+    if (!inlineVariant) await this.#setModelVariant(sessionID, variant)
   }
 
   /**
@@ -1195,11 +2421,44 @@ export class AcpService {
   }
 
   /**
-   * ACP accepts one turn per session at a time, so a prompt sent while the agent is
-   * still working is queued rather than rejected. It is recorded straight away, which
-   * is what makes it visible in the conversation while it waits.
+   * ACP accepts one turn per session at a time, so a prompt sent while the agent is still working
+   * follows the harness's mid-turn policy: Codex forwards it into the live turn, where its official
+   * adapter documents the injection, while every other harness queues it. It is recorded straight
+   * away in every case; a queued prompt carries `info.queued` until it starts.
+   *
+   * Resolves with what happened to the prompt, so a client never has to infer it:
+   * `{ disposition: "started" | "queued" | "steered", messageID }`.
    */
   async prompt(sessionID, text, model, attachments = [], variant) {
+    return this.#serializePrompt(sessionID, () =>
+      this.#withNativeSession(sessionID, () => this.#prompt(sessionID, text, model, attachments, variant)))
+  }
+
+  /**
+   * One prompt enters a session at a time. A turn only reads as active once its model is applied and
+   * `#startTurn` runs, so a second prompt arriving during the first one's load or model switch saw an
+   * idle session and started a parallel session/prompt: OMP then ran both, the bridge tracked only
+   * the later one, and the earlier reply was left hanging until the Session was reopened. Waiting here
+   * lets the second prompt find the first turn active and take the queue or steering path.
+   */
+  #serializePrompt(sessionID, operation) {
+    const previous = this.#promptGates.get(sessionID) ?? Promise.resolve()
+    const run = previous.then(operation)
+    const gate = run.then(() => {}, () => {})
+    this.#promptGates.set(sessionID, gate)
+    void gate.then(() => {
+      if (this.#promptGates.get(sessionID) === gate) this.#promptGates.delete(sessionID)
+    })
+    return run
+  }
+
+  async #withNativeSession(sessionID, operation) {
+    if (typeof this.#acp.withSession !== "function") return operation()
+    if (!this.#sessions.has(sessionID)) await this.#refreshSessions()
+    return this.#acp.withSession(sessionID, this.#sessions.get(sessionID)?.cwd, operation)
+  }
+
+  async #prompt(sessionID, text, model, attachments, variant) {
     // Refuse before touching the session: an agent that never advertised image support
     // would reject the block mid-turn, which reads as a failed prompt rather than a
     // rejected attachment.
@@ -1218,17 +2477,32 @@ export class AcpService {
     } else {
       await this.#load(sessionID)
     }
+    await this.#requireSessionDirectory(this.#sessions.get(sessionID))
     this.#resetActionsForSessionChange(sessionID)
-    if (this.#active.has(sessionID)) {
-      const messageID = this.#recordPrompt(sessionID, text, attachments)
+    // A non-empty queue without an active turn is a queued prompt applying its model before it
+    // starts; a new prompt waits behind it rather than overtaking it.
+    if (this.#active.has(sessionID) || this.#queues.get(sessionID)?.length) {
+      // A turn still waiting for the agent to close a stopped one has not reached the agent yet:
+      // steering now would inject into the stopped turn, so the prompt queues behind it instead.
+      if (this.#active.has(sessionID) && this.#midTurnPrompt === "steer" && !SLASH_PROMPT.test(text)
+        && !this.#turnsWaitingForPrevious.has(sessionID)) {
+        // A harness that documents taking input while working gets the prompt immediately instead of
+        // the queue. Slash commands must run as their own turn, so they keep the queue even here.
+        return this.#steerPrompt(sessionID, text, attachments, variant)
+      }
+      // Not acknowledged yet: the running turn may still echo its own prompt, and this one reaches
+      // the harness only when it is dequeued (see #startTurn).
+      const messageID = this.#recordPrompt(sessionID, text, attachments, { queued: true })
       const queue = this.#queues.get(sessionID) ?? []
       queue.push({ text, model, messageID, attachments, variant })
       this.#queues.set(sessionID, queue)
       this.#emit("session.updated", sessionID)
-      return
+      return { disposition: "queued", messageID }
     }
-    if (model) await this.setModel(sessionID, model, variant)
-    this.#startTurn(sessionID, text, false, attachments)
+    const savedModel = this.#fallbackModelSelections.get(sessionID)
+    const selection = model ?? (savedModel ? `${savedModel.providerID}/${savedModel.modelID}` : undefined)
+    if (selection) await this.setModel(sessionID, selection, variant)
+    return { disposition: "started", messageID: this.#startTurn(sessionID, text, false, attachments) }
   }
 
   /** Start a prompt through the session service and resolve only when that turn becomes idle. */
@@ -1257,50 +2531,360 @@ export class AcpService {
     })
   }
 
+  /** Returns the id of the recorded prompt when this call records it. */
   #startTurn(sessionID, text, recorded = false, attachments = []) {
     // From the first turn this bridge runs, its own stream is the live record for the session, the
     // same way taking ownership of an external session stops the journal being re-read for it.
     this.#adoptedSessions.delete(sessionID)
+    // A regular turn reclaims the session from any steering adoption that raced its end.
+    this.#discardAdoptedTurn(sessionID)
     const generation = (this.#turnGenerations.get(sessionID) ?? 0) + 1
     this.#turnGenerations.set(sessionID, generation)
     this.#cancelledSessions.delete(sessionID)
     this.#promptedSessions.add(sessionID)
-    if (!recorded) this.#recordPrompt(sessionID, text, attachments)
+    this.#turnResponseObserved.delete(sessionID)
+    // Active before the prompt is recorded, so recording it cannot evict this Session.
     this.#active.add(sessionID)
+    let messageID
+    try {
+      messageID = recorded ? undefined : this.#recordPrompt(sessionID, text, attachments)
+    } catch (error) {
+      this.#active.delete(sessionID)
+      throw error
+    }
+    if (recorded) this.#promptAcknowledgements.set(sessionID, { text, received: "" })
     this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
     this.#emit("session.updated", sessionID)
-    void this.#acp.request("session/prompt", {
+    let completed = false
+    void this.#requestPromptAfterPrevious(sessionID, generation, {
       sessionId: sessionID,
-      prompt: [
-        ...(text ? [{ type: "text", text }] : []),
-        ...attachments.map((attachment) => ({ type: "image", mimeType: attachment.mime, data: attachment.data }))
-      ]
-    }, 300_000).catch((error) => {
+      prompt: this.#promptBlocks(text, attachments)
+    }).then(async (result) => {
+      if (this.#requireAssistantResponse && !this.#turnResponseObserved.has(sessionID)) {
+        await new Promise((resolve) => setTimeout(resolve, this.#promptSettleMs || 50))
+      }
+      if (this.#requireAssistantResponse && this.#turnGenerations.get(sessionID) === generation
+        && result?.stopReason === "end_turn" && !this.#turnResponseObserved.has(sessionID)) {
+        throw new Error("The harness completed the turn without an assistant response. Check that the selected model and provider are available.")
+      }
+      completed = result?.stopReason === "end_turn"
+    }).catch((error) => {
       if (this.#turnGenerations.get(sessionID) === generation) {
-        this.#recordTurnFailure(sessionID, error.message)
-        this.#emit("session.error", sessionID, { message: error.message })
+        const message = turnFailureMessage(error)
+        this.#recordTurnFailure(sessionID, message)
+        this.#emit("session.error", sessionID, { message })
       }
-    }).finally(async () => {
-      if (this.#turnGenerations.get(sessionID) !== generation) return
-      // PI can write the JSON-RPC response before its final session/update notification. Do not
-      // clear #active until that tiny transport tail has drained: #handleNotification deliberately
-      // accepts those chunks, and otherwise they arrive after #settleActivity has already run.
-      if (this.#promptSettleMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.#promptSettleMs))
-      }
-      if (this.#turnGenerations.get(sessionID) !== generation) return
-      this.#active.delete(sessionID)
-      // Older adapters intentionally deliver assistant chunks after their RPC response, so their
-      // historical zero-drain behavior must stay permissive. PI opts into a real drain window above;
-      // once it closes, an even later chunk belongs to a subsequent native lifecycle, not this turn.
-      if (this.#promptSettleMs > 0) this.#promptedSessions.delete(sessionID)
-      this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
-      // The turn is over, so no activity it started is still running, whatever the adapter said.
-      this.#settleActivity(sessionID)
-      this.#emit("session.updated", sessionID)
-      this.#persistSnapshot(sessionID)
-      void this.#runNextQueued(sessionID)
+    }).finally(() => {
+      void this.#settleTurn(sessionID, generation, { completed })
+      // A stopped turn never settles; its request ending is when the harness is free for a pending name.
+      if (this.#turnGenerations.get(sessionID) !== generation) void this.#applyPendingNativeName(sessionID)
     })
+    return messageID
+  }
+
+  #promptBlocks(text, attachments) {
+    return [
+      ...(text ? [{ type: "text", text }] : []),
+      ...attachments.map((attachment) => ({ type: "image", mimeType: attachment.mime, data: attachment.data }))
+    ]
+  }
+
+  /**
+   * Shared turn teardown, keyed by the turn generation so a superseded turn can never clear the
+   * state of the turn that replaced it. Runs after every session/prompt response and after an
+   * adopted steering turn settles.
+   */
+  async #settleTurn(sessionID, generation, { completed = false } = {}) {
+    if (this.#turnGenerations.get(sessionID) !== generation) return
+    // PI can write the JSON-RPC response before its final session/update notification. Do not
+    // clear #active until that tiny transport tail has drained: #handleNotification deliberately
+    // accepts those chunks, and otherwise they arrive after #settleActivity has already run.
+    if (this.#promptSettleMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.#promptSettleMs))
+    }
+    if (this.#turnGenerations.get(sessionID) !== generation) return
+    if (this.#piNativeActivity.has(sessionID)) {
+      this.#active.delete(sessionID)
+      this.#adoptAgentTurn(sessionID)
+      return
+    }
+    this.#active.delete(sessionID)
+    this.#turnSettledAt.set(sessionID, Date.now())
+    this.#turnResponseObserved.delete(sessionID)
+    if (completed && this.#modelProviderID === "codex") {
+      const replyID = this.#chunkMessageIDs.get(`${sessionID}:assistant`)
+      const reply = (this.#messages.get(sessionID) ?? []).find((message) => message.info.id === replyID)
+      if (reply && !reply.info.error && !reply.info.interrupted) {
+        // A later background turn can share the same user prompt in the UI timeline. Mark
+        // the text already delivered as dialogue before new activity can be appended there.
+        for (let index = reply.parts.length - 1; index >= 0; index--) {
+          const part = reply.parts[index]
+          if (part.type === "reasoning" || part.type === "tool") break
+          if (part.type === "text") part.final = true
+        }
+      }
+    }
+    // Older adapters intentionally deliver assistant chunks after their RPC response, so their
+    // historical zero-drain behavior must stay permissive. PI opts into a real drain window above;
+    // once it closes, an even later chunk belongs to a subsequent native lifecycle, not this turn.
+    if (this.#promptSettleMs > 0) this.#promptedSessions.delete(sessionID)
+    this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+    // The turn is over, so no activity it started is still running, whatever the adapter said.
+    this.#settleActivity(sessionID)
+    this.#emit("session.updated", sessionID)
+    this.#persistSnapshot(sessionID)
+    void this.#runNextQueued(sessionID)
+    void this.#applyPendingNativeName(sessionID)
+  }
+
+  /**
+   * Forward a prompt into the harness's live turn. Recorded first, like every prompt, so the
+   * conversation shows what the user wrote regardless of what the adapter does with it next:
+   *
+   * - `{outcome: "injected"}`: the content joined the live turn. That turn's own session/prompt
+   *   response still owns turn end, so nothing here may settle the session.
+   * - `{outcome: "startedNewTurn"}`: the previous turn drained while the steering request was in
+   *   flight, and the adapter started this prompt as a turn of its own. The steering response
+   *   resolved at turn start rather than turn end, so the session re-enters turn state here to keep
+   *   streaming tool calls and text recorded, and the adopted turn settles from its own silence.
+   * - `{outcome: "promptRequired", reason: "noRunningTurn"}`: DeepSeek Harness reports that the
+   *   turn ended before the input could join it and asks for an ordinary `session/prompt` instead.
+   *   Nothing was delivered, so the recorded message either joins the queue behind a turn that has
+   *   already replaced the old one, or becomes a regular turn of its own.
+   * - error: an adapter that predates steering refuses the method, and an adapter can refuse the
+   *   input itself. The recorded prompt then joins the ordinary queue - the message id stays, so
+   *   nothing is redelivered twice.
+   */
+  async #steerPrompt(sessionID, text, attachments, variant) {
+    const messageID = this.#recordPrompt(sessionID, text, attachments)
+    this.#emit("session.updated", sessionID)
+    const generationAtSteer = this.#turnGenerations.get(sessionID)
+    let result = null
+    try {
+      result = await this.#acp.request(STEERING_METHOD, {
+        sessionId: sessionID,
+        prompt: this.#promptBlocks(text, attachments)
+      }, 300_000)
+    } catch (error) {
+      if (this.#active.has(sessionID)) return this.#queueSteeredPrompt(sessionID, text, attachments, variant, messageID)
+      // The live turn ended underneath the failed steering request. Keep the recorded message (it
+      // now reads as the newest user turn of an idle session) and replay it as a regular turn.
+      this.#startTurn(sessionID, text, true, attachments)
+      return { disposition: "started", messageID }
+    }
+    if (result?.outcome === "promptRequired") {
+      // The adapter received the request but refused to inject because no turn was running any
+      // more. If another turn started meanwhile this input waits behind it; otherwise the message
+      // this bridge already recorded is replayed as a regular turn, never recorded a second time.
+      if (this.#active.has(sessionID)) return this.#queueSteeredPrompt(sessionID, text, attachments, variant, messageID)
+      this.#startTurn(sessionID, text, true, attachments)
+      return { disposition: "started", messageID }
+    }
+    if (result?.outcome !== "startedNewTurn") {
+      // The live turn now answers the steered prompt, so whatever it streams next belongs after that
+      // recorded user row. Appending it to the reply already open above the row left the steered
+      // prompt with no answer of its own, and the client kept waiting for one until the turn ended.
+      this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+      return { disposition: "steered", messageID }
+    }
+    // The adapter answers startedNewTurn only after the previous prompt completed, but that prompt's
+    // session/prompt response can still be on its way here. Waiting for its teardown to be registered
+    // was a race; the generation is what decides instead. Unchanged since the steering request, the
+    // turn being replaced is the one that just ended, and bumping the generation below makes its late
+    // teardown a no-op. A Stop or another turn started meanwhile changed it, and owns the session.
+    if (this.#turnGenerations.get(sessionID) !== generationAtSteer) return { disposition: "steered", messageID }
+    const generation = (this.#turnGenerations.get(sessionID) ?? 0) + 1
+    this.#turnGenerations.set(sessionID, generation)
+    this.#active.add(sessionID)
+    this.#promptedSessions.add(sessionID)
+    this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+    this.#adoptedTurns.set(sessionID, { generation, lastStreamAt: Date.now(), idleMs: STEER_ADOPT_SETTLE_IDLE_MS })
+    this.#emit("session.updated", sessionID)
+    this.#startAdoptedTurnSweep()
+    // The adapter ran the prompt as a turn of its own, which is what a client must show.
+    return { disposition: "started", messageID }
+  }
+
+  /**
+   * Put an already-recorded steering attempt into the ordinary queue.
+   *
+   * Both the adapter refusing the method and DeepSeek Harness's `promptRequired` mean the content
+   * was not delivered. The recorded row must stay - it is what the user sent - and the queued flag
+   * is the only state the client reads to show it as waiting instead of as an answered turn.
+   */
+  #queueSteeredPrompt(sessionID, text, attachments, variant, messageID) {
+    const queue = this.#queues.get(sessionID) ?? []
+    queue.push({ text, model: undefined, messageID, attachments, variant })
+    this.#queues.set(sessionID, queue)
+    this.#setPromptQueued(sessionID, messageID, true)
+    this.#emit("session.updated", sessionID)
+    return { disposition: "queued", messageID }
+  }
+
+  /**
+   * Whether live output for an idle Session opens a turn the agent started on its own.
+   *
+   * Only a Session this bridge has run a turn in qualifies: its adapter process is the one whose
+   * background work just finished. A Stop is definitive, and output arriving right after a turn
+   * ended is that turn's transport tail (see AGENT_TURN_GRACE_MS), so neither opens a turn.
+   */
+  #opensAgentTurn(sessionID) {
+    if (this.#active.has(sessionID) || this.#cancelledSessions.has(sessionID)) return false
+    if (!this.#turnGenerations.has(sessionID)) return false
+    if (this.#historyLoader && !this.#ownedSessions.has(sessionID)) return false
+    return Date.now() - (this.#turnSettledAt.get(sessionID) ?? 0) >= this.#agentTurnGraceMs
+  }
+
+  /**
+   * Take over a turn the agent started without a prompt from this bridge, typically Claude Code
+   * resuming after a background command or subagent it was waiting on finished. It reads busy and
+   * records its output as a new reply until its own stream goes silent; a prompt or a Stop that
+   * arrives meanwhile is handled exactly as during any other turn.
+   */
+  #adoptAgentTurn(sessionID) {
+    const generation = (this.#turnGenerations.get(sessionID) ?? 0) + 1
+    this.#turnGenerations.set(sessionID, generation)
+    this.#active.add(sessionID)
+    this.#promptedSessions.add(sessionID)
+    this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+    this.#adoptedTurns.set(sessionID, {
+      generation,
+      startedAt: Date.now(),
+      lastStreamAt: Date.now(),
+      idleMs: this.#agentTurnSettleIdleMs,
+      holdForRunningTools: true
+    })
+    this.#emit("session.updated", sessionID)
+    this.#startAdoptedTurnSweep()
+  }
+
+  /** Whether the Session's current turn is one the adapter runs without a pending session/prompt. */
+  hasAdoptedTurn(sessionID) {
+    return this.#adoptedTurns.has(sessionID)
+  }
+
+  /** A tool call the adopted turn opened that has not reported an end yet. */
+  #adoptedTurnHasRunningTool(sessionID, adoption) {
+    return (this.#messages.get(sessionID) ?? []).some((message) => message.info.role === "assistant"
+      && message.parts.some((part) => part.type === "tool"
+        && ["pending", "running"].includes(part.state?.status)
+        && (part.state.time?.start ?? 0) >= adoption.startedAt))
+  }
+
+  /** Stop tracking an adopted turn. A later regular turn or Stop owns the teardown. */
+  #discardAdoptedTurn(sessionID) {
+    this.#adoptedTurns.delete(sessionID)
+    if (this.#adoptedTurns.size === 0 && this.#adoptedTurnSweep) {
+      clearInterval(this.#adoptedTurnSweep)
+      this.#adoptedTurnSweep = undefined
+    }
+  }
+
+  async #settleQuietPiTurn(sessionID, adoption) {
+    if (adoption.checkingJournal) return
+    const lastStreamAt = adoption.lastStreamAt
+    adoption.checkingJournal = true
+    try {
+      const settled = await this.#historyLoader.turnSettledSince(sessionID, adoption.startedAt)
+      if (!settled || this.#adoptedTurns.get(sessionID) !== adoption || adoption.lastStreamAt !== lastStreamAt) return
+      this.#discardAdoptedTurn(sessionID)
+      await this.#settleTurn(sessionID, adoption.generation)
+    } catch {
+      // The next sweep can retry a journal read that raced a native write.
+    } finally {
+      adoption.checkingJournal = false
+    }
+  }
+
+  /**
+   * Settles adopted turns that went silent. A codex turn can outlive the steering response by
+   * minutes, so the last stream time - refreshed by every live session/update for that session - is
+   * the only signal this bridge has that the turn finished.
+   */
+  #startAdoptedTurnSweep() {
+    if (this.#adoptedTurnSweep) return
+    this.#adoptedTurnSweep = setInterval(() => {
+      const now = Date.now()
+      for (const [sessionID, adoption] of this.#adoptedTurns) {
+        if (this.#piNativeActivity.has(sessionID)) continue
+        const idle = now - adoption.lastStreamAt
+        if (idle < adoption.idleMs) continue
+        if (adoption.holdForRunningTools && idle < AGENT_TURN_RUNNING_TOOL_CAP_MS
+          && this.#adoptedTurnHasRunningTool(sessionID, adoption)) continue
+        if (adoption.holdForRunningTools && idle < PI_DETACHED_TURN_QUIET_CAP_MS
+          && this.#historyLoader?.turnSettledSince) {
+          void this.#settleQuietPiTurn(sessionID, adoption)
+          continue
+        }
+        this.#adoptedTurns.delete(sessionID)
+        void this.#settleTurn(sessionID, adoption.generation)
+      }
+      if (this.#adoptedTurns.size === 0) {
+        clearInterval(this.#adoptedTurnSweep)
+        this.#adoptedTurnSweep = undefined
+      }
+    }, Math.min(STEER_ADOPT_SWEEP_INTERVAL_MS, Math.max(10, Math.floor(this.#agentTurnSettleIdleMs / 3))))
+    // A daemon process must not be kept alive by bookkeeping that only exists to close a race.
+    this.#adoptedTurnSweep.unref?.()
+  }
+
+  /**
+   * Stop and the prompt timeout settle a turn on the bridge side at once, but the agent only ends
+   * it when it answers the session/prompt. Sending the next prompt before that makes opencode reject
+   * it ("Session already has an active ACP prompt"), so wait for that answer first, bounded.
+   */
+  #requestPromptAfterPrevious(sessionID, generation, params) {
+    const previous = this.#promptsInFlight.get(sessionID)
+    const ready = previous ? settleWithin(previous, PREVIOUS_TURN_WAIT_MS) : Promise.resolve()
+    if (previous) this.#turnsWaitingForPrevious.set(sessionID, generation)
+    const request = ready.then(() => {
+      if (this.#turnsWaitingForPrevious.get(sessionID) === generation) this.#turnsWaitingForPrevious.delete(sessionID)
+      // A Stop, a delete or a newer turn while this one waited ended it before it reached the
+      // agent; sending it now would run a turn the app already shows as stopped.
+      if (this.#turnGenerations.get(sessionID) !== generation) return undefined
+      return this.#requestPromptWithRecovery(sessionID, params)
+    })
+    const settled = request.then(() => {}, (error) => {
+      // Our own timeout leaves the turn running in the agent: stop it there as well.
+      if (!/ACP adapter request timed out: session\/prompt/.test(error?.message ?? "")) return
+      try {
+        this.#acp.notify("session/cancel", { sessionId: sessionID })
+      } catch {
+        // The adapter is gone, and the turn with it.
+        return
+      }
+      // The agent ends the cancelled turn when it answers the request this bridge stopped waiting
+      // for; until then the next turn holds back as it does after a Stop. Its wait is bounded.
+      return error.lateResponse
+    })
+    this.#promptsInFlight.set(sessionID, settled)
+    void settled.then(() => {
+      if (this.#promptsInFlight.get(sessionID) === settled) this.#promptsInFlight.delete(sessionID)
+    })
+    return request
+  }
+
+  async #requestPromptWithRecovery(sessionID, params) {
+    try {
+      return await this.#acp.request("session/prompt", params, 300_000)
+    } catch (error) {
+      if (!this.#recoverMissingSessionOnPrompt || !missingAcpSession(error)) throw error
+      // The replay below rebuilds the transcript from what the harness stored, which does not yet
+      // include this turn's prompt: the adapter refused it. Keep the turn as recorded, and start its
+      // reply in a message of its own rather than in the last one the replay produced.
+      const messages = this.#messages.get(sessionID) ?? []
+      const promptIndex = messages.findLastIndex((message) => message.info.role === "user")
+      const turn = promptIndex >= 0 ? messages.slice(promptIndex) : []
+      this.#forgetOpenSessions([sessionID])
+      await this.#load(sessionID, true)
+      const replayed = this.#messages.get(sessionID) ?? []
+      const replayedIDs = new Set(replayed.map((message) => message.info.id))
+      this.#messages.set(sessionID, [...replayed, ...turn.filter((message) => !replayedIDs.has(message.info.id))])
+      this.#chunkMessageIDs.delete(`${sessionID}:user`)
+      this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
+      this.#emit("message.updated", sessionID)
+      return this.#acp.request("session/prompt", params, 300_000)
+    }
   }
 
   /**
@@ -1315,6 +2899,7 @@ export class AcpService {
     this.#messages.set(sessionID, messages)
     const streamedID = this.#chunkMessageIDs.get(`${sessionID}:assistant`)
     let target = streamedID ? messages.find((item) => item.info.id === streamedID) : undefined
+    const weight = target ? transcriptWeight([{ info: target.info }]) : 0
     if (!target) {
       target = {
         info: { id: randomUUID(), role: "assistant", sessionID, time: { created: Date.now() } },
@@ -1323,6 +2908,7 @@ export class AcpService {
       messages.push(target)
     }
     target.info.error = { name: "HarnessTurnError", message: message.trim() }
+    this.#messages.grow(sessionID, transcriptWeight([{ info: target.info }]) - weight)
     if (this.#historyLoader?.authoritativeHistory) {
       const failures = this.#transientFailureMessageIDs.get(sessionID) ?? new Set()
       failures.add(target.info.id)
@@ -1335,14 +2921,27 @@ export class AcpService {
   async #runNextQueued(sessionID) {
     const queue = this.#queues.get(sessionID)
     if (!queue?.length) return
-    const next = queue.shift()
-    if (!queue.length) this.#queues.delete(sessionID)
+    // The entry stays queued while its model is applied, so the session keeps reading busy through
+    // that switch. Shifting first opened an idle gap between the two turns: a client polling status
+    // saw the conversation finish, and a prompt arriving then jumped ahead of the queued one.
+    const next = queue[0]
+    const dequeue = () => {
+      queue.shift()
+      if (!queue.length) this.#queues.delete(sessionID)
+    }
     // The model is applied on dequeue: doing it on enqueue would switch the model
     // underneath the turn that was still running.
-    if (next.model) {
+    const savedModel = this.#fallbackModelSelections.get(sessionID)
+    const selection = next.model ?? (savedModel ? `${savedModel.providerID}/${savedModel.modelID}` : undefined)
+    if (selection) {
       try {
-        await this.setModel(sessionID, next.model, next.variant)
+        await this.setModel(sessionID, selection, next.variant)
       } catch (error) {
+        // A Stop during the switch discarded the queue; an unqueue removed just this prompt.
+        if (this.#queues.get(sessionID)?.[0] !== next) return this.#resumeQueue(sessionID)
+        dequeue()
+        // No longer waiting: it is a turn now, one that failed before it could start.
+        this.#setPromptQueued(sessionID, next.messageID, false)
         // The queued user prompt was already recorded when it was enqueued. A model switch refusal
         // terminates that turn; never run it on the previous model after telling the client it failed.
         this.#recordTurnFailure(sessionID, error.message)
@@ -1353,7 +2952,37 @@ export class AcpService {
         return
       }
     }
+    if (this.#queues.get(sessionID)?.[0] !== next) return this.#resumeQueue(sessionID)
+    this.#setPromptQueued(sessionID, next.messageID, false)
+    dequeue()
     this.#startTurn(sessionID, next.text, true, next.attachments ?? [])
+  }
+
+  /**
+   * The prompt being started was removed while its model switched. After a Stop nothing is queued
+   * and this is a no-op; after an unqueue the prompts behind it still have to run.
+   */
+  #resumeQueue(sessionID) {
+    if (!this.#active.has(sessionID)) void this.#runNextQueued(sessionID)
+  }
+
+  /**
+   * Drop one prompt still waiting in the queue, together with its recorded row. The running turn and
+   * the rest of the queue are untouched. Returns whether the prompt was still waiting: one that has
+   * already started is a turn, which only a Stop ends.
+   */
+  unqueue(sessionID, messageID) {
+    const queue = this.#queues.get(sessionID)
+    const index = queue ? queue.findIndex((entry) => entry.messageID === messageID) : -1
+    if (index < 0) return false
+    queue.splice(index, 1)
+    if (!queue.length) this.#queues.delete(sessionID)
+    const messages = this.#messages.get(sessionID)
+    if (messages) this.#messages.set(sessionID, messages.filter((message) => message.info.id !== messageID))
+    this.#emit("message.updated", sessionID)
+    this.#emit("session.updated", sessionID)
+    this.#persistSnapshot(sessionID)
+    return true
   }
 
   /** Cancelling drops anything still queued, including the messages recorded for it. */
@@ -1361,6 +2990,8 @@ export class AcpService {
     if (this.#historyLoader && !this.#ownedSessions.has(sessionID)) {
       throw new Error("This session is not active in the app")
     }
+    // A Stop also ends any adopted steering turn: the harness cancel is definitive either way.
+    this.#discardAdoptedTurn(sessionID)
     const queue = this.#queues.get(sessionID)
     if (queue?.length) {
       const discarded = new Set(queue.map((entry) => entry.messageID))
@@ -1371,12 +3002,22 @@ export class AcpService {
       }
       this.#emit("message.updated", sessionID)
     }
+    const wasActive = this.#active.has(sessionID)
     this.#turnGenerations.set(sessionID, (this.#turnGenerations.get(sessionID) ?? 0) + 1)
     this.#cancelledSessions.add(sessionID)
+    this.#piNativeActivity.delete(sessionID)
+    this.#turnResponseObserved.delete(sessionID)
     this.#active.delete(sessionID)
     this.#chunkMessageIDs.delete(`${sessionID}:assistant`)
     // A cancelled turn gets no closing tool_call_update at all, so settle before it is published.
     this.#settleActivity(sessionID)
+    // Live, the Stop is the only record of the interruption; replay reads it back from the harness.
+    if (wasActive) {
+      const messages = this.#messages.get(sessionID) ?? []
+      this.#messages.set(sessionID, messages)
+      if (markLatestTurnInterrupted(messages, sessionID)) this.#emit("message.updated", sessionID)
+    }
+    this.#clearPermissions(sessionID, { cancel: true })
     this.#acp.notify("session/cancel", { sessionId: sessionID })
     this.#emit("session.updated", sessionID)
     this.#persistSnapshot(sessionID)
@@ -1391,6 +3032,7 @@ export class AcpService {
       await Promise.all(this.#snapshotWrites.values())
     }
     await this.#deletedSessionIndexWrite
+    await this.#titleIndexWrite
   }
 
   /**
@@ -1405,13 +3047,163 @@ export class AcpService {
     return new Set(this.#deletedSessions)
   }
 
+  /** Persistent bridge-local names for lightweight index reads. */
+  async titleOverrides() {
+    await this.#restoreTitleIndex()
+    return new Map(this.#titles)
+  }
+
+  #titleIndexPath() {
+    return path.join(this.#snapshotDirectory, "session-titles.json")
+  }
+
+  async #restoreTitleIndex() {
+    if (this.#titleIndexLoading) return this.#titleIndexLoading
+    if (!this.#snapshotDirectory || this.#titleIndexLoaded) return
+    const loading = this.#readTitleIndex()
+    this.#titleIndexLoading = loading
+    try { await loading } finally { this.#titleIndexLoading = undefined }
+  }
+
+  async #readTitleIndex() {
+    this.#titleIndexLoaded = true
+    const merged = await this.#mergeTitleIndexFile(this.#titleIndexPath(), true)
+    if (!merged) return
+    // Older/source-checkout runs stored their bridge-local rename overrides under
+    // ~/.harness-remote/<backend>. The desktop daemon has its own state directory. Import those
+    // names as a fallback so a Session renamed through the CLI keeps its name in the app; the
+    // app's own store still wins when both contain the same id.
+    // DSH is the one backend whose title lives only in the bridge-local store: its ACP adapter
+    // exposes titles but has no rename request. The CLI/source checkout used ~/.harness-remote,
+    // while the desktop daemon uses its own state directory; import that one legacy store.
+    if (path.basename(this.#snapshotDirectory) === "deepseek") {
+      const legacy = path.join(homedir(), ".harness-remote", "deepseek", "session-titles.json")
+      if (legacy !== this.#titleIndexPath()) await this.#mergeTitleIndexFile(legacy, false)
+    }
+  }
+
+  async #mergeTitleIndexFile(file, required) {
+    try {
+      const state = JSON.parse(await readFile(file, "utf8"))
+      if (state?.version !== 1 || !state.titles || typeof state.titles !== "object" || Array.isArray(state.titles)) return false
+      for (const [sessionID, title] of Object.entries(state.titles)) {
+        if (sessionID && typeof title === "string" && title && !this.#titles.has(sessionID)) {
+          this.#titles.set(sessionID, title)
+        }
+      }
+      return true
+    } catch (error) {
+      if (required && error?.code !== "ENOENT") {
+        this.#titleIndexLoaded = false
+        throw error
+      }
+      return error?.code === "ENOENT"
+    }
+  }
+
+  async #persistTitleIndex() {
+    if (!this.#snapshotDirectory) return
+    const previous = this.#titleIndexWrite
+    const writing = previous.catch(() => undefined).then(async () => {
+      await mkdir(this.#snapshotDirectory, { recursive: true })
+      const target = this.#titleIndexPath()
+      const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
+      const titles = Object.fromEntries([...this.#titles.entries()].sort(([left], [right]) => left.localeCompare(right)))
+      await writeFile(temporary, JSON.stringify({ version: 1, titles }), { mode: 0o600 })
+      await rename(temporary, target)
+    })
+    this.#titleIndexWrite = writing
+    await writing
+  }
+
+  #modeIndexPath() {
+    return path.join(this.#snapshotDirectory, "session-modes.json")
+  }
+
+  async #restoreModeIndex() {
+    if (this.#modeIndexLoading) return this.#modeIndexLoading
+    if (!this.#snapshotDirectory || this.#modeIndexLoaded) return
+    const loading = (async () => {
+      this.#modeIndexLoaded = true
+      try {
+        const state = JSON.parse(await readFile(this.#modeIndexPath(), "utf8"))
+        if (state?.version !== 1) return
+        if (typeof state.preferred === "string" && state.preferred && this.#preferredMode === undefined) this.#preferredMode = state.preferred
+        if (typeof state.preferredPermission === "string" && state.preferredPermission && this.#preferredPermission === undefined) this.#preferredPermission = state.preferredPermission
+        const catalog = state.catalog
+        if (this.#modeCatalog === undefined && Array.isArray(catalog?.modes) && catalog.modes.length) {
+          // A default recorded before `createdDefault` may come from a reopened Session: not trusted.
+          const defaultModeId = catalog.createdDefault === true && typeof catalog.defaultModeId === "string" ? catalog.defaultModeId : undefined
+          this.#modeCatalog = { modes: catalog.modes.filter((mode) => typeof mode?.id === "string" && mode.id), ...(defaultModeId ? { defaultModeId } : {}), createdDefault: true }
+        }
+        if (state.sessions && typeof state.sessions === "object" && !Array.isArray(state.sessions)) {
+          for (const [sessionID, modeID] of Object.entries(state.sessions)) {
+            if (!sessionID || typeof modeID !== "string" || !modeID || this.#modeChoices.has(sessionID)) continue
+            const at = Number(state.chosenAt?.[sessionID])
+            this.#chooseMode(sessionID, modeID, Number.isFinite(at) && at > 0 ? at : 0)
+          }
+        }
+        if (state.permissions && typeof state.permissions === "object" && !Array.isArray(state.permissions)) {
+          for (const [sessionID, modeID] of Object.entries(state.permissions)) {
+            if (!sessionID || (modeID !== "ask" && modeID !== "auto") || this.#permissionChoices.has(sessionID)) continue
+            this.#permissionChoices.set(sessionID, modeID)
+          }
+        }
+      } catch {
+        // A missing or unreadable index only means nothing was remembered yet; the harness defaults apply.
+      }
+    })()
+    this.#modeIndexLoading = loading
+    try { await loading } finally { this.#modeIndexLoading = undefined }
+  }
+
+  async #persistModeIndex() {
+    if (!this.#snapshotDirectory) return
+    const previous = this.#modeIndexWrite
+    const writing = previous.catch(() => undefined).then(async () => {
+      await mkdir(this.#snapshotDirectory, { recursive: true })
+      const target = this.#modeIndexPath()
+      const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
+      const ids = [...this.#modeChoices.keys()].sort((left, right) => left.localeCompare(right))
+      const sessions = Object.fromEntries(ids.map((id) => [id, this.#modeChoices.get(id)]))
+      const chosenAt = Object.fromEntries(ids.flatMap((id) => this.#modeChoiceAt.get(id) ? [[id, this.#modeChoiceAt.get(id)]] : []))
+      const permissionIDs = [...this.#permissionChoices.keys()].sort((left, right) => left.localeCompare(right))
+      const permissions = Object.fromEntries(permissionIDs.map((id) => [id, this.#permissionChoices.get(id)]))
+      await writeFile(temporary, JSON.stringify({
+        version: 1,
+        ...(this.#preferredMode ? { preferred: this.#preferredMode } : {}),
+        ...(this.#preferredPermission ? { preferredPermission: this.#preferredPermission } : {}),
+        ...(this.#modeCatalog ? { catalog: this.#modeCatalog } : {}),
+        sessions,
+        chosenAt,
+        ...(permissionIDs.length ? { permissions } : {})
+      }), { mode: 0o600 })
+      await rename(temporary, target)
+    })
+    this.#modeIndexWrite = writing
+    try {
+      await writing
+    } catch {
+      // Remembering the mode is a convenience; failing to write it must not fail the switch itself.
+    }
+  }
+
   #deletedSessionIndexPath() {
     return path.join(this.#snapshotDirectory, "deleted-sessions.json")
   }
 
-  async #restoreDeletedSessionIndex() {
-    if (!this.#snapshotDirectory || this.#deletedSessionIndexLoaded) return
-    this.#deletedSessionIndexLoaded = true
+  // One shared read: concurrent callers wait for it instead of seeing an empty set, and a failed
+  // read is retried instead of leaving deleted Sessions visible.
+  #restoreDeletedSessionIndex() {
+    if (!this.#snapshotDirectory) return Promise.resolve()
+    this.#deletedSessionIndexLoading ??= this.#readDeletedSessionIndex().catch((error) => {
+      this.#deletedSessionIndexLoading = undefined
+      throw error
+    })
+    return this.#deletedSessionIndexLoading
+  }
+
+  async #readDeletedSessionIndex() {
     try {
       const state = JSON.parse(await readFile(this.#deletedSessionIndexPath(), "utf8"))
       if (state?.version !== 1 || !Array.isArray(state.sessionIDs)) return
@@ -1419,10 +3211,7 @@ export class AcpService {
         if (typeof sessionID === "string" && sessionID) this.#deletedSessions.add(sessionID)
       }
     } catch (error) {
-      if (error?.code !== "ENOENT") {
-        this.#deletedSessionIndexLoaded = false
-        throw error
-      }
+      if (error?.code !== "ENOENT") throw error
     }
   }
 
@@ -1449,20 +3238,41 @@ export class AcpService {
     return path.join(this.#snapshotDirectory, `${name}.json`)
   }
 
-  async #restoreSnapshot(sessionID) {
-    if (!this.#snapshotDirectory || this.#restoredSnapshots.has(sessionID)) return
-    this.#restoredSnapshots.add(sessionID)
+  /**
+   * Every caller waits for the same read. At startup the Session list reads every snapshot at once,
+   * so a long Session's file can still be in flight when that Session is opened; returning early
+   * there let the load clear the transcript and start its replay, and the read then landed on top
+   * of it. The rest of the replay was merged into the old transcript: its text doubled onto the
+   * messages it already had, and the turns that open with a tool call piled up at the end as one
+   * Activity with no reply.
+   */
+  #restoreSnapshot(sessionID) {
+    if (!this.#snapshotDirectory) return Promise.resolve()
+    let restoring = this.#restoredSnapshots.get(sessionID)
+    if (!restoring) {
+      restoring = this.#readSnapshot(sessionID)
+      this.#restoredSnapshots.set(sessionID, restoring)
+    }
+    return restoring
+  }
+
+  async #readSnapshot(sessionID) {
+    await this.#restoreTitleIndex()
     try {
       const snapshot = JSON.parse(await readFile(this.#snapshotPath(sessionID), "utf8"))
       if (snapshot?.version !== 1) return
       // A freshly created Session is already loaded in this process. Its first snapshot can still
       // contain the empty pre-prompt transcript while a real prompt has since been recorded in
       // memory; restoring that stale file here would erase the visible user turn. Snapshots only
-      // seed a Session that has not been loaded yet (restart or cache eviction).
-      if (!this.#loaded.has(sessionID) && Array.isArray(snapshot.messages)) {
+      // seed a Session that has not been loaded yet (restart or cache eviction), and never one
+      // whose replay is already rebuilding it.
+      if (!this.#loaded.has(sessionID) && !this.#replaying.has(sessionID) && Array.isArray(snapshot.messages)) {
         const fragmented = mergeFragmentedPiSnapshot(snapshot.messages)
+          // A prompt still queued when the snapshot was written never reached the harness, and the
+          // queue it waited in did not survive the restart: restored, it would read as queued forever.
+          .filter((message) => message?.info?.queued !== true)
         const restored = healPoisonedSnapshot(fragmented)
-        if (restored.length !== fragmented.length) {
+        if (restored.length !== snapshot.messages.length) {
           this.#dirtySnapshots.add(sessionID)
           this.#dirtyStart.set(sessionID, Date.now())
         }
@@ -1476,7 +3286,11 @@ export class AcpService {
         this.#messages.set(sessionID, restored)
       }
       if (Array.isArray(snapshot.todos)) this.#todos.set(sessionID, snapshot.todos)
-      if (!this.#preferListedTitles && typeof snapshot.title === "string" && snapshot.title) this.#titles.set(sessionID, snapshot.title)
+      if (this.#fallbackModelCatalog && typeof snapshot.selectedModel?.modelID === "string"
+        && snapshot.selectedModel.providerID === this.#modelProviderID) {
+        this.#fallbackModelSelections.set(sessionID, snapshot.selectedModel)
+      }
+      if (!this.#preferListedTitles && !this.#titles.has(sessionID) && typeof snapshot.title === "string" && snapshot.title) this.#titles.set(sessionID, snapshot.title)
       if (snapshot?.deleted === true) this.#deletedSessions.add(sessionID)
     } catch (error) {
       if (error?.code !== "ENOENT") this.#emit("session.error", sessionID, { message: "Stored session snapshot is unreadable" })
@@ -1516,11 +3330,13 @@ export class AcpService {
         const cachedMessages = this.#messages.get(sessionID) ?? []
         const healedMessages = healPoisonedSnapshot(cachedMessages)
         if (healedMessages !== cachedMessages) this.#messages.set(sessionID, healedMessages)
+        else this.#messages.refresh(sessionID)
         const snapshot = JSON.stringify({
           version: 1,
           messages: journalOwnsTranscript ? [] : healedMessages,
           todos: this.#todos.get(sessionID) ?? [],
           title: this.#titleFor(sessionID),
+          ...(this.#fallbackModelCatalog ? { selectedModel: this.#fallbackModelSelections.get(sessionID) } : {}),
           deleted: this.#deletedSessions.has(sessionID)
         })
         const target = this.#snapshotPath(sessionID)
@@ -1594,7 +3410,7 @@ export class AcpService {
 
   async #requireSession(sessionID) {
     await this.#restoreDeletedSessionIndex()
-    await this.#refreshSessions()
+    if (this.#refreshSessionListOnRead || !this.#sessions.has(sessionID)) await this.#refreshSessions()
     await this.#restoreSnapshot(sessionID)
     if (this.#deletedSessions.has(sessionID) || !this.#sessions.has(sessionID)) {
       throw new Error("Harness session not found")
@@ -1606,6 +3422,10 @@ export class AcpService {
     if (this.#deletedSessions.has(sessionID)) throw new Error("Harness session not found")
     const session = this.#sessions.get(sessionID)
     if (!session) throw new Error("Harness session not found")
+    // A prompt or read that arrived while the Session was being closed must not race the close:
+    // wait for it to finish, then load the Session again from the harness.
+    const unloading = this.#unloading.get(sessionID)
+    if (unloading) await unloading.catch(() => undefined)
     if (!force && this.#loaded.has(sessionID)) return
     // Config options only arrive with a real ACP session/load, which a harness may refuse —
     // Codex does for any conversation another client holds open. Sharing one in-flight load
@@ -1644,6 +3464,7 @@ export class AcpService {
   async #loadSession(sessionID, requireConfigOptions = false, replaceHistory = false) {
     const session = this.#sessions.get(sessionID)
     if (!session) throw new Error("Harness session not found")
+    this.#touchSession(sessionID)
     await this.#restoreSnapshot(sessionID)
     const authoritativeState = await this.#refreshActionState(sessionID, false)
     let previousMessages = mergeFragmentedPiSnapshot(this.#messages.get(sessionID) ?? [])
@@ -1703,6 +3524,10 @@ export class AcpService {
         }
       }
     }
+    // A single adapter process is not restarted by a request on its own, and the one that opened
+    // this Session may have exited since. A project-scoped client starts its own process per request.
+    await this.#requireSessionDirectory(session)
+    if (typeof this.#acp.withSession !== "function") await this.#acp.start?.()
     if (await this.#openWithoutReplay(sessionID, session)) return
     this.#replaying.add(sessionID)
     this.#messages.set(sessionID, [])
@@ -1720,9 +3545,12 @@ export class AcpService {
       if (this.#replaySettleMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, this.#replaySettleMs))
       }
-      this.#rememberConfigOptions(sessionID, result.configOptions)
-      const replayedMessages = mergeFragmentedPiSnapshot(this.#messages.get(sessionID) ?? [])
-      this.#messages.set(sessionID, replaceHistory ? replayedMessages : mergeReplay(previousMessages, replayedMessages))
+      this.#rememberSessionConfiguration(sessionID, result)
+      await this.#restoreModeChoice(sessionID)
+      const replayedMessages =mergeFragmentedPiSnapshot(this.#messages.get(sessionID) ?? [])
+      this.#messages.set(sessionID, chronologicalReplay(this.#replayAuthoritative
+        ? carryTurnFailures(previousMessages, authoritativeReplay(previousMessages, replayedMessages))
+        : replaceHistory ? replayedMessages : mergeReplay(previousMessages, replayedMessages)))
       // Replayed history is finished work by definition, and the adapter does not always close the
       // tool calls in it. Settling before the signature check keeps the restored (already settled)
       // snapshot and this replay comparable, so an unchanged history still reads as unchanged.
@@ -1734,6 +3562,7 @@ export class AcpService {
       }
       this.#loaded.add(sessionID)
       this.#persistSnapshot(sessionID)
+      this.#enforceLoadedSessionLimit(sessionID)
     } catch (error) {
       this.#messages.set(sessionID, previousMessages)
       this.#todos.set(sessionID, previousTodos)
@@ -1755,6 +3584,15 @@ export class AcpService {
     return this.#historyLoader?.authoritativeHistory !== true && !this.#journalPageWhileOwned
   }
 
+  async #requireSessionDirectory(session) {
+    if (!this.#requireExistingDirectory) return
+    try {
+      if (!(await stat(session.cwd)).isDirectory()) throw new Error("Not a directory")
+    } catch (error) {
+      throw new Error(`Session project directory is missing or inaccessible: ${session.cwd}. History is still available; restore the directory before continuing this Session.`, { cause: error })
+    }
+  }
+
   /**
    * Open one stored Session on the ACP connection without asking for its transcript back.
    *
@@ -1763,14 +3601,18 @@ export class AcpService {
    * it flattens into `user_message_chunk`s. For a Session whose transcript already came from the
    * journal that replay is pure cost - minutes of notifications on a long conversation - and pure
    * harm, because the ids it invents do not match the ones the app was just given, and the
-   * pseudo-user messages in it are not turns anyone typed.
+   * pseudo-user messages in it are not turns anyone typed. PI also has an authoritative journal,
+   * and its adapter can fail while replaying a session created by a newer native PI release.
    *
    * ACP's own answer to this is `session/resume`, which opens the same stored Session and returns
    * the same `configOptions` with no replay at all. It is used only when the running adapter
    * advertised it, so an older build of the same harness still opens through `session/load`.
    */
   async #openWithoutReplay(sessionID, session) {
-    if (!this.#journalSeedsOwnedTranscript()) return false
+    if (!this.#historyLoader || (
+      !this.#journalSeedsOwnedTranscript()
+      && !(this.#historyLoader.authoritativeHistory && this.#historyLoader.claimOnLoad)
+    )) return false
     if (!this.#acp.sessionCapabilities?.resume) return false
     const result = await this.#acp.request(
       "session/resume",
@@ -1778,9 +3620,12 @@ export class AcpService {
       300_000
     )
     this.#acpOpenSessions.add(sessionID)
-    this.#rememberConfigOptions(sessionID, result?.configOptions)
+    if (this.#historyLoader.claimOnLoad) this.#ownedSessions.add(sessionID)
+    this.#rememberSessionConfiguration(sessionID, result)
+    await this.#restoreModeChoice(sessionID)
     this.#loaded.add(sessionID)
     this.#persistSnapshot(sessionID)
+    this.#enforceLoadedSessionLimit(sessionID)
     return true
   }
 
@@ -1800,16 +3645,53 @@ export class AcpService {
     return this.#sessionListing
   }
 
+  #rememberSessionConfiguration(sessionID, result) {
+    if (Array.isArray(result?.modes?.availableModes)) this.#legacyModes.set(sessionID, structuredClone(result.modes))
+    if (Array.isArray(result?.configOptions) || result?.models) {
+      this.#rememberConfigOptions(sessionID, modelConfigOptionFromSessionResponse(result))
+      this.#modelSwitchMethods.set(sessionID, Array.isArray(result?.models?.availableModels)
+        && !result?.configOptions?.some((option) => option.id === "model") ? "session/set_model" : "session/set_config_option")
+    }
+  }
+
   #rememberConfigOptions(sessionID, configOptions) {
     if (Array.isArray(configOptions)) this.#configOptions.set(sessionID, configOptions)
   }
 
-  #recordPrompt(sessionID, text, attachments = []) {
+  /**
+   * A queued prompt is recorded the moment it is accepted, so its user row can reach the transcript
+   * before the running turn has streamed anything. That turn's reply still belongs above the queued
+   * rows: appended after them it read as the queued prompt's answer, so the client settled the queued
+   * prompt early and showed both prompts stacked with no reply between them.
+   */
+  #insertLiveMessage(sessionID, messages, message, replaying) {
+    const queue = !replaying && message.info.role === "assistant" ? this.#queues.get(sessionID) : undefined
+    if (queue?.length) {
+      const queuedIDs = new Set(queue.map((entry) => entry.messageID))
+      const index = messages.findIndex((item) => queuedIDs.has(item.info.id))
+      if (index >= 0) {
+        messages.splice(index, 0, message)
+        this.#messages.grow(sessionID, transcriptWeight([message]))
+        return
+      }
+    }
+    messages.push(message)
+    this.#messages.grow(sessionID, transcriptWeight([message]))
+  }
+
+  /**
+   * Record a user prompt in the live transcript. A queued prompt is marked `info.queued` until it is
+   * dequeued: that flag is the one authority clients read to show it as waiting rather than as a turn
+   * of the conversation, so it survives remounts and is the same for every client of this bridge.
+   */
+  #recordPrompt(sessionID, text, attachments = [], { queued = false } = {}) {
     const messageID = randomUUID()
+    const created = Date.now()
+    this.#lastPrompt.set(sessionID, created)
     const messages = this.#messages.get(sessionID) ?? []
     this.#messages.set(sessionID, messages)
     messages.push({
-      info: { id: messageID, role: "user", sessionID, time: { created: Date.now() } },
+      info: { id: messageID, role: "user", sessionID, time: { created }, ...(queued ? { queued: true } : {}) },
       parts: [
         { id: `${messageID}:text`, type: "text", text },
         ...attachments.map((attachment, index) => ({
@@ -1821,10 +3703,24 @@ export class AcpService {
         }))
       ]
     })
-    this.#promptAcknowledgements.set(sessionID, { text, received: "" })
+    this.#messages.grow(sessionID, transcriptWeight([messages.at(-1)]))
+    // The acknowledgement suppresses the harness echoing this prompt back. A queued prompt sets it
+    // on dequeue instead: set here, it replaced the running turn's and let that echo through as a
+    // duplicate user row below the queued one.
+    if (!queued) this.#promptAcknowledgements.set(sessionID, { text, received: "" })
     this.#emit("message.updated", sessionID)
     this.#persistSnapshot(sessionID)
     return messageID
+  }
+
+  /** Mark a recorded prompt as waiting in the queue, or as no longer waiting once it is dequeued. */
+  #setPromptQueued(sessionID, messageID, queued) {
+    const message = this.#messages.get(sessionID)?.find((item) => item.info.id === messageID)
+    if (!message) return
+    if (queued) message.info.queued = true
+    else delete message.info.queued
+    this.#emit("message.updated", sessionID)
+    this.#persistSnapshot(sessionID)
   }
 
   /**
@@ -1858,10 +3754,52 @@ export class AcpService {
   }
 
   #handleNotification({ method, params }) {
+    if (method === "_harness_remote/pi_activity" && this.#historyLoader?.turnSettledSince) {
+      const { sessionId, active } = params ?? {}
+      if (!this.#acpOpenSessions.has(sessionId) || typeof active !== "boolean") return
+      if (active && !this.#cancelledSessions.has(sessionId)) {
+        this.#piNativeActivity.add(sessionId)
+        if (!this.#active.has(sessionId)) this.#adoptAgentTurn(sessionId)
+      } else if (this.#piNativeActivity.delete(sessionId)) {
+        const adopted = this.#adoptedTurns.get(sessionId)
+        if (adopted) {
+          this.#discardAdoptedTurn(sessionId)
+          void this.#settleTurn(sessionId, adopted.generation)
+        }
+      }
+      return
+    }
     if (method !== "session/update" || !params?.sessionId || !params.update) return
     const { sessionId, update } = params
+    const modelReply = this.#modelCommandReplies.get(sessionId)
+    if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+      if (modelReply) modelReply.configurationUpdated = true
+      this.#rememberConfigOptions(sessionId, update.configOptions)
+      this.#followHarnessMode(sessionId)
+      return
+    }
+    if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+      const legacy = this.#legacyModes.get(sessionId)
+      if (legacy) legacy.currentModeId = update.currentModeId
+      const option = modeConfigOption(this.#configOptions.get(sessionId))
+      if (option) option.currentValue = update.currentModeId
+      this.#followHarnessMode(sessionId)
+      return
+    }
+    if (modelReply && ["agent_message_chunk", "user_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate)) {
+      if (update.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") modelReply.chunks.push(update.content.text)
+      return
+    }
     const replaying = this.#replaying.has(sessionId)
     const session = this.#sessions.get(sessionId)
+    if (!replaying) {
+      const adoption = this.#adoptedTurns.get(sessionId)
+      if (adoption) adoption.lastStreamAt = Date.now()
+      const agentOutput = update.sessionUpdate === "tool_call"
+        || ((update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk")
+          && update.content?.type === "text" && Boolean(update.content.text))
+      if (agentOutput && this.#opensAgentTurn(sessionId)) this.#adoptAgentTurn(sessionId)
+    }
     if (update.sessionUpdate === "available_commands_update") {
       const commands = Array.isArray(update.availableCommands)
         ? update.availableCommands.filter((command) => typeof command?.name === "string")
@@ -1898,7 +3836,7 @@ export class AcpService {
           info: { id: messageID, role: "assistant", sessionID: sessionId, time: { created: Date.now() } },
           parts: []
         }
-        messages.push(message)
+        this.#insertLiveMessage(sessionId, messages, message, replaying)
       }
       // A reasoning part is closed by the part that follows it, but only the message-chunk path did
       // that: reasoning followed by a tool call — Claude's normal shape — stayed open forever, which
@@ -1911,8 +3849,13 @@ export class AcpService {
         id: update.toolCallId,
         messageID,
         type: "tool",
-        tool: update._meta?.toolName ?? update.title,
+        // Claude's adapter names the tool under its own namespace; without it the tool name fell back
+        // to the title, which for a shell call is the command line itself.
+        tool: update._meta?.toolName ?? update._meta?.claudeCode?.toolName ?? update.title,
         callID: update.toolCallId,
+        // ACP's own classification (read, edit, execute, search, fetch, think, ...): the client
+        // labels calls by it instead of guessing from tool names.
+        kind: typeof update.kind === "string" ? update.kind : undefined,
         state: {
           status: update.status === "in_progress" ? "running" : update.status,
           input: update.rawInput,
@@ -1920,6 +3863,7 @@ export class AcpService {
           time: { start: Date.now() }
         }
       })
+      this.#messages.grow(sessionId, partWeight(message.parts.at(-1)))
       if (!replaying) this.#emit("message.updated", sessionId)
       return
     }
@@ -1928,12 +3872,20 @@ export class AcpService {
         .flatMap((message) => message.parts)
         .find((part) => part.type === "tool" && part.callID === update.toolCallId)
       if (!tool?.state) return
+      const weight = partWeight(tool)
       const output = update.rawOutput ?? update.content
         ?.flatMap((item) => item.type === "content" && item.content?.type === "text" ? [item.content.text] : [])
         .join("")
-      tool.state.status = update.status === "in_progress" ? "running" : update.status === "failed" ? "error" : update.status
+      // An update carries only the fields that changed. The input and title in particular often
+      // arrive here rather than on the opening tool_call, and an update without a status must not
+      // erase the one the call already has.
+      if (update.status) tool.state.status = update.status === "in_progress" ? "running" : update.status === "failed" ? "error" : update.status
+      if (update.rawInput && typeof update.rawInput === "object") tool.state.input = update.rawInput
+      if (typeof update.title === "string" && update.title) tool.state.title = update.title
+      if (typeof update.kind === "string") tool.kind = update.kind
       if (output) tool.state.output = typeof output === "string" ? output : JSON.stringify(output)
       if (tool.state.time && ["completed", "error"].includes(tool.state.status)) tool.state.time.end = Date.now()
+      this.#messages.grow(sessionId, partWeight(tool) - weight)
       if (!replaying) this.#emit("message.updated", sessionId)
       return
     }
@@ -1956,24 +3908,46 @@ export class AcpService {
       : undefined
     if (!image && (update.content?.type !== "text" || !update.content.text)) return
     const role = update.sessionUpdate === "user_message_chunk" ? "user" : "assistant"
+    if (!replaying && role === "assistant" && !thought && (image || update.content.text?.trim())) {
+      this.#turnResponseObserved.add(sessionId)
+    }
     const partType = thought ? "reasoning" : image ? "file" : "text"
     // Acknowledgements only suppress a live echo of the prompt we just recorded;
     if (role === "assistant" && !replaying && this.#cancelledSessions.has(sessionId)) return
     if (role === "assistant" && !replaying && !this.#active.has(sessionId) && !this.#promptedSessions.has(sessionId)) return
     if (role === "user" && !replaying && this.#isAcknowledgedPromptChunk(sessionId, update.content.text)) return
     if (role === "user" && !image && isHarnessInjectedText(update.content.text)) return
+    if (role === "assistant" && !thought && !image && isSyntheticAssistantText(update.content.text)) return
+    if (role === "user" && !image && isInterruptionMarker(update.content.text)) {
+      const messages = this.#messages.get(sessionId) ?? []
+      this.#messages.set(sessionId, messages)
+      markLatestTurnInterrupted(messages, sessionId)
+      // Whatever the adapter sends next belongs to a new reply, not to the interrupted one.
+      this.#chunkMessageIDs.delete(`${sessionId}:assistant`)
+      if (!replaying) this.#emit("message.updated", sessionId)
+      return
+    }
+    // The Codex desktop app wraps the request in its UI state; session/load replays it that way.
+    const text = role === "user" && !image ? stripAmbientContext(update.content.text) : update.content?.text
     if (!replaying && session) session.updatedAt = new Date().toISOString()
     const counterpartKey = `${sessionId}:${role === "user" ? "assistant" : "user"}`
     this.#chunkMessageIDs.delete(counterpartKey)
     const chunkKey = `${sessionId}:${role}`
+    if (replaying && role === "user" && this.#replayUserChunksAreMessages) this.#chunkMessageIDs.delete(chunkKey)
     // PI sends a new message id for every streaming fragment. During a live turn the bridge's
     // id is authoritative, so all adjacent fragments remain one Markdown message. Replay keeps
     // adapter ids because it reconstructs historical conversation boundaries.
-    const messageID = !replaying && role === "assistant"
+    let messageID = !replaying && role === "assistant"
       ? this.#chunkMessageIDs.get(chunkKey) ?? update.messageId ?? randomUUID()
       : update.messageId ?? this.#chunkMessageIDs.get(chunkKey) ?? randomUUID()
-    this.#chunkMessageIDs.set(chunkKey, messageID)
     const messages = this.#messages.get(sessionId) ?? []
+    // Codex can send more activity after settling a turn and reuse a prior wire id. The
+    // adopted turn must have its own envelope so the existing reply stays visible in the chat.
+    if (!replaying && role === "assistant" && this.#modelProviderID === "codex"
+      && !this.#chunkMessageIDs.has(chunkKey) && messages.some((item) => item.info.id === messageID)) {
+      messageID = randomUUID()
+    }
+    this.#chunkMessageIDs.set(chunkKey, messageID)
     this.#messages.set(sessionId, messages)
     let message = messages.find((item) => item.info.id === messageID)
     if (!message) {
@@ -1981,12 +3955,19 @@ export class AcpService {
         info: { id: messageID, role, sessionID: sessionId, time: { created: Date.now() } },
         parts: []
       }
-      messages.push(message)
+      this.#insertLiveMessage(sessionId, messages, message, replaying)
     }
     const previous = message.parts.at(-1)
     const now = Date.now()
     if (previous?.type === "reasoning" && partType !== "reasoning" && previous.time && !previous.time.end) {
       previous.time.end = now
+    }
+    // Two replies streamed back to back are two paragraphs, not one run-on sentence.
+    let continuesPrevious = previous?.type === partType
+    if (!replaying && role === "assistant" && this.#assistantMessageIDsSeparateReplies && typeof update.messageId === "string") {
+      const source = this.#chunkSourceIDs.get(sessionId)
+      if (continuesPrevious && source && source !== update.messageId) continuesPrevious = false
+      this.#chunkSourceIDs.set(sessionId, update.messageId)
     }
     if (image) {
       message.parts.push({
@@ -1996,21 +3977,23 @@ export class AcpService {
         mime: image.mime,
         url: `data:${image.mime};base64,${image.data}`
       })
-    } else if (previous?.type === partType) {
-      previous.text += update.content.text
+    } else if (continuesPrevious) {
+      previous.text += text
     } else {
       message.parts.push({
         id: `${messageID}:${partType}:${message.parts.length}`,
         messageID,
         type: partType,
-        text: update.content.text,
+        text,
         ...(partType === "reasoning" ? { time: { start: now } } : {})
       })
     }
+    this.#messages.grow(sessionId, !image && continuesPrevious ? text.length : partWeight(message.parts.at(-1)))
     if (!replaying) this.#emit("message.updated", sessionId)
   }
 
   #emit(type, sessionId, extra = {}) {
+    if (sessionId && type !== "session.deleted") this.#touchSession(sessionId)
     const event = { type, sessionId, ...extra }
     for (const listener of this.#listeners) listener(event)
   }

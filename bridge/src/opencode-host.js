@@ -1,5 +1,9 @@
 import { spawn, spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import { EventEmitter } from "node:events"
+import { withoutGatewayCredentials } from "./child-environment.js"
+import { assertLegacyOpenCode } from "./opencode-discovery.js"
+import { windowsShimInvocation } from "./windows-command.js"
 
 const DEFAULT_START_TIMEOUT_MS = 15_000
 
@@ -9,10 +13,7 @@ const DEFAULT_START_TIMEOUT_MS = 15_000
 // command shims (and bare commands resolved through PATHEXT); native executables remain direct.
 function openCodeSpawnInvocation(command, args, platform, environment) {
   if (platform !== "win32" || /\.(?:exe|com)$/i.test(command)) return { command, args }
-  return {
-    command: environment.ComSpec ?? "cmd.exe",
-    args: ["/d", "/s", "/c", command, ...args]
-  }
+  return windowsShimInvocation(command, args, environment)
 }
 
 function stopWindowsProcessTree(processID) {
@@ -154,6 +155,16 @@ function forwardStderrLines(child, emitLine) {
   })
 }
 
+/**
+ * Credentials for an OpenCode server that only the daemon talks to. OpenCode hands its server
+ * password to every tool command it runs (OPENCODE_SERVER_PASSWORD), so it must never be the
+ * gateway's own password: an agent turn could otherwise authenticate against the gateway as a
+ * paired client. Every daemon request to OpenCode reads them back from the host object.
+ */
+export function internalServerCredentials() {
+  return { username: "harness-remote", password: randomBytes(32).toString("base64url") }
+}
+
 export class ManagedOpenCodeHost extends EventEmitter {
   constructor({
     command = "opencode",
@@ -228,6 +239,8 @@ export class ManagedOpenCodeHost extends EventEmitter {
   }
 
   async #start() {
+    // The shared `opencode` command can now be v2. Never expose it through v1's HTTP contract.
+    if (this.spawnProcess === spawn) assertLegacyOpenCode(this.command, { platform: this.platform, environment: this.environment })
     const invocation = openCodeSpawnInvocation(
       this.command,
       ["serve", "--hostname", this.host, "--port", String(this.port)],
@@ -235,6 +248,7 @@ export class ManagedOpenCodeHost extends EventEmitter {
       this.environment
     )
     const child = this.spawnProcess(invocation.command, invocation.args, {
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       // Keep OpenCode stdout quiet so the daemon owns the startup summary. Pipe stderr instead of
       // inheriting it so every upstream warning can be identified as OpenCode by the parent CLI.
       // POSIX production isolates only this managed tree; shutdown snapshots and kills those exact
@@ -243,7 +257,7 @@ export class ManagedOpenCodeHost extends EventEmitter {
       windowsHide: true,
       detached: this.isolatePosixProcessTree,
       env: {
-        ...this.environment,
+        ...withoutGatewayCredentials(this.environment),
         OPENCODE_SERVER_USERNAME: this.username,
         OPENCODE_SERVER_PASSWORD: this.password
       }

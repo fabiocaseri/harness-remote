@@ -325,8 +325,7 @@ function startTargetDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -348,6 +347,8 @@ async function ready(url) {
 
 async function seed(page) {
   await page.addInitScript(({ key, sourcePort, targetPort }) => {
+    // These smokes open Session rows directly; Classic keeps Projects expanded.
+    localStorage.setItem("harness-remote.skin", "classic")
     localStorage.setItem(key, JSON.stringify([
       { id: "source-profile", name: "Source Machine", config: { backend: "codex", host: "127.0.0.1", port: sourcePort, username: "harness", password: "testpw" } },
       { id: "target-profile", name: "Target Machine", config: { backend: "claude", host: "127.0.0.1", port: targetPort, username: "harness", password: "testpw" } }
@@ -393,7 +394,7 @@ try {
   preview = startPreview()
   await ready(APP_ORIGIN)
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 })
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   const pageErrors = []
   page.on("pageerror", (error) => pageErrors.push(error.message))
@@ -401,7 +402,7 @@ try {
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
 
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible", timeout: 12_000 })
-  await page.getByRole("button", { name: new RegExp(SESSION_TITLE) }).click()
+  await page.getByRole("button", { name: new RegExp(SESSION_TITLE) }).first().click()
   await page.getByRole("heading", { name: SESSION_TITLE }).waitFor({ state: "visible", timeout: 12_000 })
   await page.getByText(TRANSCRIPT_MARKER, { exact: true }).waitFor({ state: "visible", timeout: 12_000 })
 

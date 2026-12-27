@@ -37,6 +37,18 @@ export const FolderIcon = ({ className = "", size = 20 }: { className?: string; 
   </svg>
 )
 
+/** A push pin: tilted and hollow when it can be pinned, upright and solid once it is. */
+export const PinIcon = ({ size = 16, pinned = false }: { size?: number; pinned?: boolean }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+    data-pinned={pinned ? "true" : undefined}>
+    <g transform={pinned ? undefined : "rotate(45 12 12)"}>
+      <path d="M12 17v5" />
+      <path fill={pinned ? "currentColor" : "none"} d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+    </g>
+  </svg>
+)
+
 export const ChatIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
   <svg 
     width={size} 
@@ -130,6 +142,24 @@ export const PaperclipIcon = ({ className = "", size = 20 }: { className?: strin
     aria-label="Attach"
   >
     <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
+  </svg>
+)
+
+export const PhoneIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <rect x="6" y="2" width="12" height="20" rx="2.5" />
+    <path d="M11 18h2" />
   </svg>
 )
 
@@ -420,6 +450,24 @@ export const AgentIcon = ({ className = "", size = 20 }: { className?: string; s
   </svg>
 )
 
+export const PuzzleIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    role="img"
+    aria-label="Plugins"
+  >
+    <path d="M8.5 3.5h4a1.5 1.5 0 0 1 1.5 1.5v1.2a2.3 2.3 0 1 0 4.6 0V5a1.5 1.5 0 0 1 1.5-1.5h.4v4a1.5 1.5 0 0 1-1.5 1.5h-1.2a2.3 2.3 0 1 0 0 4.6H19a1.5 1.5 0 0 1 1.5 1.5v4h-4a1.5 1.5 0 0 1-1.5-1.5v-1.2a2.3 2.3 0 1 0-4.6 0V19a1.5 1.5 0 0 1-1.5 1.5h-4v-4a1.5 1.5 0 0 1 1.5-1.5h1.2a2.3 2.3 0 1 0 0-4.6H5A1.5 1.5 0 0 1 3.5 9V5h4Z" />
+  </svg>
+)
+
 export const AlertIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
   <svg
     width={size}
@@ -437,5 +485,47 @@ export const AlertIcon = ({ className = "", size = 20 }: { className?: string; s
     <path d="M10.3 3.6 1.9 18a2 2 0 0 0 1.7 3h16.8a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0z" />
     <path d="M12 9v4" />
     <path d="M12 17h.01" />
+  </svg>
+)
+
+export const ShieldIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+  </svg>
+)
+
+export const SlidersIcon = ({ className = "", size = 20 }: { className?: string; size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M4 6h10" />
+    <path d="M18 6h2" />
+    <path d="M4 12h4" />
+    <path d="M12 12h8" />
+    <path d="M4 18h12" />
+    <path d="M20 18h0" />
+    <circle cx="16" cy="6" r="2" />
+    <circle cx="10" cy="12" r="2" />
+    <circle cx="18" cy="18" r="2" />
   </svg>
 )
