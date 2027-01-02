@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
+import { findAndroidActivationTarget } from "./native-session-attention-android.ts"
 import { desktopAttentionNotification } from "./native-session-attention-notification-presentation.ts"
 
 function event(overrides = {}) {
@@ -93,7 +94,40 @@ test("Attention Inbox enriches only emitted notifications with bounded native me
   assert.match(source, /const existingContext = notificationContextRef\.current\.get\(target\.key\)/)
   assert.match(source, /\.\.\.existingContext,[\s\S]*sessionTitle: target\.title/, "remembering a Session must not discard an already resolved Project label")
   assert.match(source, /subscribeDesktopAttentionActivation/)
-  assert.match(source, /candidate\.machineID === activation\.machineID && candidate\.agent\.id === activation\.agentID/)
+  // Activation resolves among every available harness, so a Ready notification from a harness
+  // without questions/permissions (Claude Code) still opens its Session.
+  assert.match(source, /findAndroidActivationTarget\(activation, sessionTargetsRef\.current\.values\(\), sourcesRef\.current\)/)
+  assert.match(source, /const target = findSessionTarget\(activation\)/)
+  assert.match(source, /agent\.state === "available" && agent\.capabilities\.sessions !== false/)
   assert.match(source, /openAttentionSession\(target, activation\.sessionID\)/)
   assert.doesNotMatch(source, /loadMessagePage|loadMessages|loadTranscript/)
+})
+
+test("a desktop activation resolves only the harness with its exact identity", () => {
+  const target = (machineID, id) => ({ connectionID: "saved", machineID, agent: { id } })
+  const claude = target("machine-1", "claude")
+  const targets = [target("machine-1", "codex"), target("machine-2", "claude"), claude]
+  // The desktop shell reports no connection, unlike an Android deep link.
+  const activation = { machineID: "machine-1", agentID: "claude", sessionID: "session-123" }
+  assert.equal(findAndroidActivationTarget(activation, targets, []), claude)
+  assert.equal(findAndroidActivationTarget({ ...activation, agentID: "pi" }, targets, []), undefined)
+})
+
+test("approval identity comes first and explicit command is distinct from scope", () => {
+  const notification = desktopAttentionNotification(event({ command: "npm test", executionDirectory: "/workspace" }))
+  assert.ok(notification.body.startsWith("Workstation · Codex"))
+  assert.match(notification.body, /Command: npm test/)
+  assert.match(notification.body, /Execution directory: \/workspace/)
+  assert.match(notification.body, /Boundary:/)
+  assert.match(desktopAttentionNotification(event()).body, /Exact command not supplied/)
+  assert.match(desktopAttentionNotification(event({ targetPath: "/workspace/notes.txt", toolKind: "edit" })).body, /Target file: \/workspace\/notes.txt/)
+  assert.doesNotMatch(desktopAttentionNotification(event({ targetPath: "/workspace/notes.txt" })).body, /Exact command not supplied/)
+  assert.match(desktopAttentionNotification(event({ command: "x".repeat(301) })).body, /Command: open the Session to review full details/)
+  assert.match(desktopAttentionNotification(event({ command: "echo one\necho two" })).body, /Command: open the Session to review full details/)
+  assert.doesNotMatch(desktopAttentionNotification(event({ command: "echo one\necho two" })).body, /echo one/)
+  assert.match(desktopAttentionNotification(event({ executionDirectory: "/tmp\nother" })).body, /Execution directory: open the Session to review full details/)
+  assert.ok(desktopAttentionNotification(event({ machineName: "Other machine" })).body.startsWith("Other machine · Codex"))
+  const crowded = desktopAttentionNotification(event({ requestedAction: "x".repeat(850), command: "npm test" }))
+  assert.ok(crowded.body.length <= 1000)
+  assert.doesNotMatch(crowded.body, /Command: npm tes(?!t)/)
 })

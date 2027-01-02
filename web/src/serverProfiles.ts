@@ -7,10 +7,15 @@ export const LEGACY_STORAGE_KEY = "opencode.remote.server"
 export const ACTIVE_BACKEND_STORAGE_KEY = "opencode.remote.backend"
 export const BACKEND_STORAGE_KEYS = {
   opencode: "opencode.remote.server.opencode",
+  opencode2: "opencode.remote.server.opencode2",
   omp: "opencode.remote.server.omp",
   pi: "opencode.remote.server.pi",
   claude: "opencode.remote.server.claude",
-  codex: "opencode.remote.server.codex"
+  codex: "opencode.remote.server.codex",
+  copilot: "opencode.remote.server.copilot",
+  mimo: "opencode.remote.server.mimo",
+  deepseek: "opencode.remote.server.deepseek",
+  antigravity: "opencode.remote.server.antigravity"
 } as const
 
 export const SERVER_PROFILES_STORAGE_KEY = "opencode.remote.serverProfiles"
@@ -26,7 +31,7 @@ export type SavedServerProfile = {
   config: ServerConfig
 }
 
-const BACKENDS: BackendKind[] = ["opencode", "omp", "pi", "claude", "codex"]
+const BACKENDS: BackendKind[] = ["opencode", "opencode2", "omp", "pi", "claude", "codex", "copilot", "mimo", "deepseek", "antigravity"]
 
 function defaultConfig(backend: BackendKind): ServerConfig {
   return {
@@ -39,7 +44,7 @@ function defaultConfig(backend: BackendKind): ServerConfig {
 }
 
 function isBackend(value: unknown): value is BackendKind {
-  return value === "opencode" || value === "omp" || value === "pi" || value === "claude" || value === "codex"
+  return value === "opencode" || value === "opencode2" || value === "omp" || value === "pi" || value === "claude" || value === "codex" || value === "copilot" || value === "mimo" || value === "deepseek" || value === "antigravity"
 }
 
 function parseConfig(value: unknown, fallbackBackend: BackendKind): ServerConfig | null {
@@ -56,7 +61,7 @@ function profileID(): string {
 }
 
 function profileName(backend: BackendKind, position: number): string {
-  const label = backend === "omp" ? "Oh My Pi" : backend === "pi" ? "PI" : backend === "claude" ? "Claude Code" : backend === "codex" ? "Codex CLI" : "OpenCode"
+  const label = backend === "omp" ? "Oh My Pi" : backend === "pi" ? "PI" : backend === "claude" ? "Claude Code" : backend === "codex" ? "Codex" : backend === "copilot" ? "GitHub Copilot CLI" : backend === "mimo" ? "MiMo Code" : backend === "deepseek" ? "DeepSeek Harness" : backend === "antigravity" ? "Google Antigravity CLI" : backend === "opencode2" ? "OpenCode 2" : "OpenCode Legacy"
   return position === 0 ? `${label} server` : `${label} server ${position + 1}`
 }
 
@@ -232,6 +237,12 @@ export function persistServerProfiles(profiles: SavedServerProfile[], activeProf
   if (profileChanged) {
     window.dispatchEvent(new CustomEvent(ACTIVE_PROFILE_CHANGED_EVENT, { detail: activeProfileID }))
   }
+}
+
+/** The 2.x server profiles keep passwords in localStorage and nothing reads them any more. Platforms
+    that move passwords into a secure store call this once the move succeeded. */
+export function removeLegacyServerProfiles(): void {
+  for (const key of [LEGACY_STORAGE_KEY, SERVER_PROFILES_STORAGE_KEY, ...Object.values(BACKEND_STORAGE_KEYS)]) localStorage.removeItem(key)
 }
 
 export function createServerProfile(name: string, backend: BackendKind): SavedServerProfile {

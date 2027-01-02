@@ -220,8 +220,7 @@ function startDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -238,6 +237,8 @@ async function ready(url) {
 
 async function seed(page) {
   await page.addInitScript(({ key, port, machineID }) => {
+    // These smokes open Session rows directly; Classic keeps Projects expanded.
+    localStorage.setItem("harness-remote.skin", "classic")
     localStorage.setItem(key, JSON.stringify([{
       id: machineID,
       name: "OpenCode unmounted durable",
@@ -280,14 +281,14 @@ try {
   preview = startPreview()
   await ready(APP_ORIGIN)
   browser = await chromium.launch({ headless: true })
-  context = await browser.newContext({ viewport: { width: 1366, height: 768 } })
+  context = await browser.newContext({ locale: "en-US", viewport: { width: 1366, height: 768 } })
   const page = await context.newPage()
   await seed(page)
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
 
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible" })
-  const aButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_A}`) })
-  const bButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_B}`) })
+  const aButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_A}`) }).first()
+  const bButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_B}`) }).first()
   await aButton.waitFor({ state: "visible", timeout: 5_000 })
   await bButton.waitFor({ state: "visible", timeout: 5_000 })
   await aButton.click()

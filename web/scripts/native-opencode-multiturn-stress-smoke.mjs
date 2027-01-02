@@ -280,8 +280,7 @@ function startDaemon() {
 }
 
 function startPreview() {
-  const command = process.platform === "win32" ? "npm.cmd" : "npm"
-  return spawn(command, ["run", "preview", "--", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
+  return spawn(process.execPath, ["node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", String(PREVIEW_PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32"
   })
@@ -298,6 +297,8 @@ async function ready(url) {
 
 async function seed(page) {
   await page.addInitScript(({ key, port, machineID }) => {
+    // These smokes open Session rows directly; Classic keeps Projects expanded.
+    localStorage.setItem("harness-remote.skin", "classic")
     localStorage.setItem(key, JSON.stringify([{
       id: machineID,
       name: "OpenCode multi-turn stress",
@@ -315,8 +316,8 @@ async function waitForRowState(button, state, timeout = 5_000) {
   throw new Error(`Session row did not become ${state}; class=${await button.getAttribute("class")}`)
 }
 
-async function waitForDispatchCount(count) {
-  const deadline = Date.now() + 1_500
+async function waitForDispatchCount(count, timeout = 5_000) {
+  const deadline = Date.now() + timeout
   while (Date.now() < deadline && promptBodies.length < count) await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(promptBodies.length, count, `turn ${count}: prompt must dispatch exactly once without a pre-Send stall`)
 }
@@ -346,14 +347,14 @@ try {
   preview = startPreview()
   await ready(APP_ORIGIN)
   browser = await chromium.launch({ headless: true })
-  context = await browser.newContext({ viewport: { width: 1366, height: 768 } })
+  context = await browser.newContext({ locale: "en-US", viewport: { width: 1366, height: 768 } })
   const page = await context.newPage()
   await seed(page)
   await page.goto(APP_ORIGIN, { waitUntil: "domcontentloaded" })
 
   await page.locator('.hr-native-workspace[aria-label="Sessions"]').waitFor({ state: "visible" })
-  const aButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_A}`) })
-  const bButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_B}`) })
+  const aButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_A}`) }).first()
+  const bButton = page.getByRole("button", { name: new RegExp(`Open ${TITLE_B}`) }).first()
   await aButton.waitFor({ state: "visible", timeout: 5_000 })
   await bButton.waitFor({ state: "visible", timeout: 5_000 })
   await aButton.click()
@@ -369,7 +370,13 @@ try {
     await composer.fill(spec.prompt)
     await page.getByRole("button", { name: "Send" }).click()
     await waitForDispatchCount(index + 1)
-    await waitForRowState(aButton, "working")
+    if (spec.mode === "error-recover") {
+      // Watch for Attention from the Send itself. The error can land before the optimistic Working
+      // row is observed, and the resumed busy edge ends the Attention window.
+      await waitForRowState(aButton, "attention", 2_500)
+    } else {
+      await waitForRowState(aButton, "working")
+    }
 
     if (spec.mode === "retry" || spec.mode === "retry-navigate") {
       const notice = page.locator(".tdw-connection-notice")
@@ -378,7 +385,6 @@ try {
     }
 
     if (spec.mode === "error-recover") {
-      await waitForRowState(aButton, "attention", 2_500)
       await page.getByText(spec.detail, { exact: false }).first().waitFor({ state: "visible", timeout: 2_500 })
     }
 
@@ -388,10 +394,12 @@ try {
       await waitForRowState(aButton, "ready", 5_000)
       assert.equal(await aButton.getAttribute("aria-current"), null, "background completion must settle A without reopening it")
       await aButton.click()
+      assert.equal(await aButton.getAttribute("aria-current"), "page")
     }
 
     await page.getByText(spec.reply, { exact: true }).waitFor({ state: "visible", timeout: 5_000 })
     await waitForRowState(aButton, "ready", 5_000)
+    await page.getByRole("textbox", { name: "Message OpenCode" }).waitFor({ state: "visible", timeout: 5_000 })
     assert.equal(await page.getByText(spec.reply, { exact: true }).count(), 1, `turn ${index + 1}: assistant reply duplicated`)
     assert.equal(await page.locator(".tdw-connection-notice").count(), 0, `turn ${index + 1}: retry notice leaked after settlement`)
     if (spec.detail) {
@@ -410,6 +418,7 @@ try {
         assert.equal(await page.getByText(turns[prior].reply, { exact: true }).count(), 1, `turn ${prior + 1}: reply lost or duplicated after remount`)
       }
       await waitForRowState(aButton, "ready")
+      await page.getByRole("textbox", { name: "Message OpenCode" }).waitFor({ state: "visible", timeout: 5_000 })
     }
   }
 

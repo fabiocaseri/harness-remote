@@ -9,6 +9,20 @@ import { messageText } from "./message-content"
 
 export type NativeSessionPromptStatus = "accepted" | "pending" | "uncertain"
 
+/**
+ * What the daemon did with an accepted prompt, when it says so (ACP harnesses do; legacy OpenCode
+ * over HTTP does not). `queued` means it waits behind the running turn and is not a turn yet.
+ */
+export type NativeSessionPromptDisposition = { disposition: "started" | "queued" | "steered"; messageID?: string }
+
+function parseDisposition(data: unknown): NativeSessionPromptDisposition | undefined {
+  const result = data && typeof data === "object" ? (data as { result?: unknown }).result : undefined
+  if (!result || typeof result !== "object") return undefined
+  const { disposition, messageID } = result as { disposition?: unknown; messageID?: unknown }
+  if (disposition !== "started" && disposition !== "queued" && disposition !== "steered") return undefined
+  return { disposition, ...(typeof messageID === "string" && messageID ? { messageID } : {}) }
+}
+
 export type PendingNativeSessionPrompt = {
   clientRequestId: string
   text: string
@@ -147,12 +161,13 @@ export function markPendingNativeSessionPromptAccepted(target: NativeSessionSurf
   clearPendingNativeSessionPrompt(target)
 }
 
-function parseStatus(data: unknown): NativeSessionPromptStatus {
-  if (data && typeof data === "object") {
-    const value = (data as { status?: unknown }).status
+function parseStatus(data: unknown, httpStatus: number): NativeSessionPromptStatus {
+  if (data && typeof data === "object" && "status" in data) {
+    const value = data.status
     if (value === "accepted" || value === "pending" || value === "uncertain") return value
   }
-  return "accepted"
+  // The daemon sends 202 only for an unconfirmed delivery, so losing its body must not read as accepted.
+  return httpStatus === 202 ? "uncertain" : "accepted"
 }
 
 function errorDetail(body: unknown, status: number): string {
@@ -179,7 +194,7 @@ export async function sendNativeSessionPrompt(
   text: string,
   model?: ModelSelection | null,
   attachments: AttachmentPart[] = []
-): Promise<{ status: NativeSessionPromptStatus; clientRequestId: string }> {
+): Promise<{ status: NativeSessionPromptStatus; clientRequestId: string; outcome?: NativeSessionPromptDisposition }> {
   const normalized = text.trim()
   if (!normalized) throw new Error("A text prompt is required")
   const requestedModel = normalizeModel(model)
@@ -223,6 +238,7 @@ export async function sendNativeSessionPrompt(
   }
 
   let status: NativeSessionPromptStatus
+  let outcome: NativeSessionPromptDisposition | undefined
   if (isDesktopPlatform()) {
     const result = await desktopRequestResult(target.config, { path, method: "POST", body })
     if (!result.ok) {
@@ -233,7 +249,8 @@ export async function sendNativeSessionPrompt(
       }
       throw new Error(result.error.message)
     }
-    status = parseStatus(result.response.data)
+    status = parseStatus(result.response.data, result.response.status)
+    outcome = parseDisposition(result.response.data)
   } else {
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -261,7 +278,8 @@ export async function sendNativeSessionPrompt(
         clearPendingNativeSessionPrompt(target)
         throw new Error(errorDetail(response.data, response.status))
       }
-      status = parseStatus(response.data)
+      status = parseStatus(response.data, response.status)
+      outcome = parseDisposition(response.data)
     } else {
       let response: Response
       try {
@@ -278,12 +296,13 @@ export async function sendNativeSessionPrompt(
         clearPendingNativeSessionPrompt(target)
         throw new Error(errorDetail(data, response.status))
       }
-      status = parseStatus(data)
+      status = parseStatus(data, response.status)
+      outcome = parseDisposition(data)
     }
   }
 
   if (status === "accepted") markPendingNativeSessionPromptAccepted(target)
-  return { status, clientRequestId: pending.clientRequestId }
+  return { status, clientRequestId: pending.clientRequestId, ...(outcome ? { outcome } : {}) }
 }
 
 
@@ -336,7 +355,7 @@ export async function sendNativeSessionCommand(
   command: string,
   argumentsText = "",
   model?: ModelSelection | null
-): Promise<{ status: NativeSessionPromptStatus; clientRequestId: string }> {
+): Promise<{ status: NativeSessionPromptStatus; clientRequestId: string; outcome?: NativeSessionPromptDisposition }> {
   const normalizedCommand = command.replace(/^\/+/, "").trim()
   const normalizedArguments = argumentsText.trim()
   if (!normalizedCommand) throw new Error("A command name is required")
@@ -379,13 +398,15 @@ export async function sendNativeSessionCommand(
   }
 
   let status: NativeSessionPromptStatus
+  let outcome: NativeSessionPromptDisposition | undefined
   if (isDesktopPlatform()) {
     const result = await desktopRequestResult(target.config, { path, method: "POST", body })
     if (!result.ok) {
       if (result.error.code === "http" && Number(result.error.status) >= 400) clearPendingNativeSessionCommand(target)
       throw new Error(result.error.message)
     }
-    status = parseStatus(result.response.data)
+    status = parseStatus(result.response.data, result.response.status)
+    outcome = parseDisposition(result.response.data)
   } else {
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -413,7 +434,8 @@ export async function sendNativeSessionCommand(
         clearPendingNativeSessionCommand(target)
         throw new Error(errorDetail(response.data, response.status))
       }
-      status = parseStatus(response.data)
+      status = parseStatus(response.data, response.status)
+      outcome = parseDisposition(response.data)
     } else {
       let response: Response
       try {
@@ -430,10 +452,11 @@ export async function sendNativeSessionCommand(
         clearPendingNativeSessionCommand(target)
         throw new Error(errorDetail(data, response.status))
       }
-      status = parseStatus(data)
+      status = parseStatus(data, response.status)
+      outcome = parseDisposition(data)
     }
   }
 
   if (status === "accepted") clearPendingNativeSessionCommand(target)
-  return { status, clientRequestId: pending.clientRequestId }
+  return { status, clientRequestId: pending.clientRequestId, ...(outcome ? { outcome } : {}) }
 }
