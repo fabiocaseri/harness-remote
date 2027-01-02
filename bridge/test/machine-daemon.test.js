@@ -1,7 +1,13 @@
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
 import test from "node:test"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { MachineDaemon, createMachineDaemonServer } from "../src/machine-daemon.js"
+
+// Handoff admits only real directories under the configured roots; with no roots that is cwd.
+const repo = process.cwd()
 
 class FakeAcp extends EventEmitter {
   closed = false
@@ -213,7 +219,7 @@ test("machine handoff checkpoints a created target before link enrichment can fa
   daemon.registerAcpHost({ id: "codex", agent: codex })
   daemon.registerAcpHost({ id: "pi", agent: pi, bridgeConfig: { backend: "pi" } })
 
-  const targetSessions = [{ id: "pi-old", directory: "/repo" }]
+  const targetSessions = [{ id: "pi-old", directory: repo }]
   let creates = 0
   let claimOptions
   createMachineDaemonServer({
@@ -230,8 +236,8 @@ test("machine handoff checkpoints a created target before link enrichment can fa
             async listSessions() { return targetSessions },
             async createSession(input) {
               creates += 1
-              assert.deepEqual(input, { directory: "/repo" }, "handoff creation must not apply title/model before target checkpoint")
-              const created = { id: "pi-new", directory: "/repo" }
+              assert.deepEqual(input, { directory: repo }, "handoff creation must not apply title/model before target checkpoint")
+              const created = { id: "pi-new", directory: repo }
               targetSessions.push(created)
               return created
             },
@@ -255,7 +261,7 @@ test("machine handoff checkpoints a created target before link enrichment can fa
   const result = await claimOptions.handoffSession(
     "codex",
     "source-native-1",
-    { targetAgentID: "pi", directory: "/repo", title: "Continue source" },
+    { targetAgentID: "pi", directory: repo, title: "Continue source" },
     { checkpoint: async (value) => checkpoints.push(structuredClone(value)) }
   )
 
@@ -272,7 +278,7 @@ test("machine handoff reconciles one ACP Session created behind a lost session/n
   daemon.registerAcpHost({ id: "codex", agent: codex })
   daemon.registerAcpHost({ id: "pi", agent: pi, bridgeConfig: { backend: "pi" } })
 
-  const targetSessions = [{ id: "pi-old", directory: "/repo" }]
+  const targetSessions = [{ id: "pi-old", directory: repo }]
   let creates = 0
   let claimOptions
   createMachineDaemonServer({
@@ -287,7 +293,7 @@ test("machine handoff reconciles one ACP Session created behind a lost session/n
             async listSessions() { return targetSessions },
             async createSession() {
               creates += 1
-              targetSessions.push({ id: "pi-recovered", directory: "/repo" })
+              targetSessions.push({ id: "pi-recovered", directory: repo })
               throw new Error("simulated lost session/new response")
             },
             async claimSession() { return true },
@@ -307,7 +313,7 @@ test("machine handoff reconciles one ACP Session created behind a lost session/n
 
   let recovery
   await assert.rejects(
-    () => claimOptions.handoffSession("codex", "source-native-1", { targetAgentID: "pi", directory: "/repo" }),
+    () => claimOptions.handoffSession("codex", "source-native-1", { targetAgentID: "pi", directory: repo }),
     (error) => {
       assert.equal(error.ambiguous, true)
       recovery = error.recovery
@@ -319,11 +325,177 @@ test("machine handoff reconciles one ACP Session created behind a lost session/n
   const reconciled = await claimOptions.reconcileHandoff(
     "codex",
     "source-native-1",
-    { targetAgentID: "pi", directory: "/repo" },
+    { targetAgentID: "pi", directory: repo },
     recovery
   )
   assert.equal(reconciled.target.sessionID, "pi-recovered")
   assert.equal(creates, 1, "read-only reconciliation must not replay session/new")
+})
+
+test("machine handoff only creates target Sessions inside the roots or managed Task worktrees", async () => {
+  const daemon = new MachineDaemon({ id: "machine_test", name: "workstation" })
+  const codex = new FakeAcp()
+  const pi = new FakeAcp()
+  daemon.registerAcpHost({ id: "codex", agent: codex })
+  daemon.registerAcpHost({ id: "pi", agent: pi, bridgeConfig: { backend: "pi" } })
+  const base = await mkdtemp(path.join(tmpdir(), "harness-handoff-root-"))
+  const root = path.join(base, "root")
+  const outside = path.join(base, "outside")
+  const stateDirectory = path.join(base, "state")
+  const worktree = path.join(stateDirectory, "worktrees", "task-1")
+  await Promise.all([mkdir(root), mkdir(outside), mkdir(worktree, { recursive: true })])
+  const created = []
+  let claimOptions
+  createMachineDaemonServer({
+    daemon,
+    config: { backend: "codex", port: 4097, roots: [root], stateDirectory },
+    primaryAcp: codex,
+    sessionOperationLedger: { marker: "ledger" },
+    sessionLinkStore: { async addHandoff() {} },
+    createServer: (options) => ({
+      acpService: options.config.backend === "pi"
+        ? {
+            async listSessions() { return [] },
+            async createSession(input) { created.push(input.directory); return { id: `pi-${created.length}` } },
+            async claimSession() { return true },
+            async prompt() {},
+            async abort() {}
+          }
+        : { async claimSession() { return true }, async prompt() {}, async abort() {} },
+      emit() {}
+    }),
+    createRouter: () => ({ marker: "router" }),
+    createClaimServer: (options) => { claimOptions = options; return { marker: "claim" } },
+    createLaunchServer: ({ innerServer }) => innerServer,
+    createModelServer: ({ innerServer }) => innerServer,
+    createFinishServer: ({ innerServer }) => innerServer,
+    createWorkThreadServerFactory: ({ innerServer }) => innerServer
+  })
+  const handoff = (directory) => claimOptions.handoffSession("codex", "source-native-1", { targetAgentID: "pi", directory })
+
+  try {
+    for (const directory of [outside, `${root}${path.sep}..${path.sep}outside`, path.join(root, "missing")]) {
+      await assert.rejects(handoff(directory), (error) => error.code === "invalid_request" && !error.ambiguous)
+    }
+    assert.deepEqual(created, [], "a rejected directory must never reach session/new")
+
+    // Unnormalized spelling: admitted by its resolved form, but passed through verbatim.
+    const rootSpelling = `${root}${path.sep}.${path.sep}`
+    await handoff(rootSpelling)
+    await handoff(worktree)
+    assert.deepEqual(created, [rootSpelling, worktree], "the caller's directory string stays the Session identity")
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test("machine handoff continues a Session that lives outside the roots in its own Project", async () => {
+  const daemon = new MachineDaemon({ id: "machine_test", name: "workstation" })
+  const codex = new FakeAcp()
+  const pi = new FakeAcp()
+  daemon.registerAcpHost({ id: "codex", agent: codex })
+  daemon.registerAcpHost({ id: "pi", agent: pi, bridgeConfig: { backend: "pi" } })
+  const base = await mkdtemp(path.join(tmpdir(), "harness-handoff-source-"))
+  const root = path.join(base, "root")
+  const outside = path.join(base, "outside")
+  const otherOutside = path.join(base, "other-outside")
+  const stateDirectory = path.join(base, "state")
+  await Promise.all([mkdir(root), mkdir(outside), mkdir(otherOutside)])
+  const created = []
+  // The source harness is the only authority on where its own Session lives.
+  const codexSessions = [{ id: "source-native-1", directory: outside }]
+  let claimOptions
+  createMachineDaemonServer({
+    daemon,
+    config: { backend: "codex", port: 4097, roots: [root], stateDirectory },
+    primaryAcp: codex,
+    sessionOperationLedger: { marker: "ledger" },
+    sessionLinkStore: { async addHandoff() {} },
+    createServer: (options) => ({
+      acpService: options.config.backend === "pi"
+        ? {
+            async listSessions() { return [] },
+            async createSession(input) { created.push(input.directory); return { id: `pi-${created.length}`, directory: input.directory } },
+            async claimSession() { return true },
+            async prompt() {},
+            async abort() {}
+          }
+        : {
+            async listSessions() { return codexSessions },
+            async claimSession() { return true },
+            async prompt() {},
+            async abort() {}
+          },
+      emit() {}
+    }),
+    createRouter: () => ({ marker: "router" }),
+    createClaimServer: (options) => { claimOptions = options; return { marker: "claim" } },
+    createLaunchServer: ({ innerServer }) => innerServer,
+    createModelServer: ({ innerServer }) => innerServer,
+    createFinishServer: ({ innerServer }) => innerServer,
+    createWorkThreadServerFactory: ({ innerServer }) => innerServer
+  })
+  const handoff = (sourceSessionID, directory) => claimOptions.handoffSession("codex", sourceSessionID, { targetAgentID: "pi", directory })
+
+  try {
+    // A Session listed there by its own harness is continued in that Project, root boundary or not.
+    const result = await handoff("source-native-1", outside)
+    assert.equal(result.target.directory, outside)
+    assert.deepEqual(created, [outside])
+
+    // The Session identity is what authorizes the directory: another id in the same place is not.
+    await assert.rejects(handoff("source-native-2", outside), (error) => error.code === "invalid_request")
+    // Nor does one listing make every other outside directory writable.
+    await assert.rejects(handoff("source-native-1", otherOutside), (error) => error.code === "invalid_request")
+    assert.deepEqual(created, [outside], "a rejected directory must never reach session/new")
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test("machine handoff does not trust an HTTP Session listing without a reported directory", async () => {
+  const daemon = new MachineDaemon({ id: "machine_test", name: "workstation" })
+  const http = new FakeHttpHost()
+  const pi = new FakeAcp()
+  daemon.registerManagedHttpHost({ id: "opencode", host: http })
+  daemon.registerAcpHost({ id: "pi", agent: pi, bridgeConfig: { backend: "pi" } })
+  const base = await mkdtemp(path.join(tmpdir(), "harness-handoff-http-"))
+  const root = path.join(base, "root")
+  const outside = path.join(base, "outside")
+  await Promise.all([mkdir(root), mkdir(outside)])
+  let claimOptions
+  let created = false
+  createMachineDaemonServer({
+    daemon,
+    config: { backend: "pi", port: 4097, roots: [root], stateDirectory: path.join(base, "state") },
+    primaryAcp: pi,
+    sessionOperationLedger: { marker: "ledger" },
+    createServer: () => ({
+      acpService: {
+        async listSessions() { return [] },
+        async createSession() { created = true; return { id: "pi-new" } }
+      },
+      emit() {}
+    }),
+    createRouter: () => ({ marker: "router" }),
+    createClaimServer: (options) => { claimOptions = options; return { marker: "claim" } },
+    createLaunchServer: ({ innerServer }) => innerServer,
+    createModelServer: ({ innerServer }) => innerServer,
+    createFinishServer: ({ innerServer }) => innerServer,
+    createWorkThreadServerFactory: ({ innerServer }) => innerServer
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ sessions: [{ id: "source-native-1" }] })
+  try {
+    await assert.rejects(
+      claimOptions.handoffSession("opencode", "source-native-1", { targetAgentID: "pi", directory: outside }),
+      (error) => error.code === "invalid_request"
+    )
+    assert.equal(created, false)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(base, { recursive: true, force: true })
+  }
 })
 
 test("machine Session mutations acquire ACP ownership lazily and reuse it", async () => {
@@ -411,6 +583,138 @@ test("machine Session mutations acquire ACP ownership lazily and reuse it", asyn
     command: "help",
     arguments: "models"
   })
+  assert.ok(requests[0].options.signal instanceof AbortSignal)
+  // /command waits for the whole turn, so it deliberately carries no control-plane timeout.
+  assert.equal(requests[1].options.signal, undefined)
+})
+
+test("hung internal OpenCode mutations time out as uncertain instead of staying pending", async () => {
+  // The command call is the exception in the body below: /command waits for the whole
+  // turn, so it carries no timeout and a slow-but-finishing command must succeed.
+  const daemon = new MachineDaemon({ id: "machine_test", name: "workstation" })
+  const codex = new FakeAcp()
+  daemon.registerAcpHost({ id: "codex", agent: codex })
+  daemon.registerManagedHttpHost({ id: "opencode", host: new FakeHttpHost(), eager: false })
+
+  let claimOptions
+  createMachineDaemonServer({
+    daemon,
+    config: { backend: "codex", port: 4097 },
+    primaryAcp: codex,
+    internalFetchTimeoutMs: 50,
+    sessionOperationLedger: { marker: "ledger" },
+    createServer: () => ({ acpService: {}, emit() {} }),
+    createRouter: () => ({ marker: "router" }),
+    createClaimServer: (options) => { claimOptions = options; return { marker: "claim" } },
+    createLaunchServer: ({ innerServer }) => innerServer,
+    createModelServer: ({ innerServer }) => innerServer,
+    createFinishServer: ({ innerServer }) => innerServer,
+    createWorkThreadServerFactory: ({ innerServer }) => innerServer
+  })
+
+  const signals = []
+  let commandOptions
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (url, options) => {
+    if (String(url).includes("/command")) {
+      commandOptions = options
+      // A turn that takes longer than the 50ms control-plane budget still completes.
+      return new Promise((resolve) => setTimeout(() => resolve({ ok: true, status: 200 }), 120))
+    }
+    return new Promise((_resolve, reject) => {
+      signals.push(options.signal)
+      // AbortSignal.timeout's timer does not keep the event loop alive on Node 22; hold it
+      // like a real socket would until the abort lands.
+      const keepAlive = setTimeout(() => reject(new Error("fake fetch was never aborted")), 10_000)
+      options.signal.addEventListener("abort", () => {
+        clearTimeout(keepAlive)
+        reject(new DOMException("timed out", "TimeoutError"))
+      }, { once: true })
+    })
+  }
+  try {
+    await assert.rejects(
+      claimOptions.promptSession("opencode", "native-http-1", { text: "hi", directory: "/repo" }),
+      (error) => error.code === "session_prompt_uncertain" && error.ambiguous === true
+    )
+    await claimOptions.commandSession("opencode", "native-http-1", { command: "help", directory: "/repo" })
+    await assert.rejects(
+      claimOptions.stopSession("opencode", "native-http-1", { directory: "/repo" }),
+      (error) => error.code === "session_stop_uncertain" && error.ambiguous === true
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.equal(signals.length, 2)
+  assert.ok(signals.every((signal) => signal instanceof AbortSignal))
+  assert.equal(commandOptions.signal, undefined)
+})
+
+test("hung daemon handoff listing and creation time out instead of wedging on pending", async () => {
+  const daemon = new MachineDaemon({ id: "machine_test", name: "workstation" })
+  const codex = new FakeAcp()
+  daemon.registerAcpHost({ id: "codex", agent: codex })
+  daemon.registerManagedHttpHost({ id: "opencode", host: new FakeHttpHost(), eager: false })
+
+  let claimOptions
+  createMachineDaemonServer({
+    daemon,
+    config: { backend: "codex", port: 4097 },
+    primaryAcp: codex,
+    internalFetchTimeoutMs: 50,
+    sessionOperationLedger: { marker: "ledger" },
+    createServer: () => ({ acpService: {}, emit() {} }),
+    createRouter: () => ({ marker: "router" }),
+    createClaimServer: (options) => { claimOptions = options; return { marker: "claim" } },
+    createLaunchServer: ({ innerServer }) => innerServer,
+    createModelServer: ({ innerServer }) => innerServer,
+    createFinishServer: ({ innerServer }) => innerServer,
+    createWorkThreadServerFactory: ({ innerServer }) => innerServer
+  })
+
+  const neverAnswers = (options) => new Promise((_resolve, reject) => {
+    // AbortSignal.timeout's timer does not keep the event loop alive on Node 22; hold it
+    // like a real socket would until the abort lands.
+    const keepAlive = setTimeout(() => reject(new Error("fake fetch was never aborted")), 10_000)
+    options.signal.addEventListener("abort", () => {
+      clearTimeout(keepAlive)
+      reject(new DOMException("timed out", "TimeoutError"))
+    }, { once: true })
+  })
+  const methods = []
+  const signals = []
+  let answerListings = false
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (_url, options) => {
+    methods.push(options.method)
+    signals.push(options.signal)
+    // A hung listing never answers; once listings answer, only the creation POST hangs.
+    return answerListings && options.method === "GET"
+      ? Promise.resolve({ ok: true, status: 200, async json() { return [] } })
+      : neverAnswers(options)
+  }
+  try {
+    // A hung snapshot listing fails before anything is created.
+    await assert.rejects(
+      claimOptions.handoffSession("codex", "source-native-1", { targetAgentID: "opencode", directory: repo }),
+      (error) => error.code === "agent_unavailable"
+    )
+    assert.deepEqual(methods, ["GET"])
+    answerListings = true
+
+    // A hung creation surfaces as uncertain with the recovery snapshot taken before it.
+    await assert.rejects(
+      claimOptions.handoffSession("codex", "source-native-1", { targetAgentID: "opencode", directory: repo }),
+      (error) => error.code === "handoff_uncertain"
+        && error.ambiguous === true
+        && error.recovery?.kind === "native-session-handoff-create"
+        && Array.isArray(error.recovery.beforeSessionIDs)
+    )
+    assert.deepEqual(methods, ["GET", "GET", "POST"])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.ok(signals.every((signal) => signal instanceof AbortSignal))
 })
 
 test("machine Session claim fails if the native Session disappears before ownership is retained", async () => {

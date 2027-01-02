@@ -10,17 +10,12 @@ const read = (name) => readFileSync(path.join(here, name), "utf8").replace(/\r\n
 const MOBILE_SHEETS = [
   "taskdesk-mobile-navigation.css",
   "conversation-control-plane-overrides.css",
-  "conversation-control-plane-mobile-polish.css",
-  "v3-mobile-regression-fixes.css",
-  "v3-mobile-landscape-grid-fix.css",
-  "v3-mobile-workspace-switcher-polish.css",
-  "v3-mobile-a11y-fix.css",
-  "v3-mobile-product-parity.css",
+  "v3-mobile.css",
   "session-first-navigation.css",
   "session-first-workbench.css"
 ]
 
-const parity = read("v3-mobile-product-parity.css")
+const parity = read("v3-mobile.css")
 const workbench = read("session-first-workbench.css")
 const standalone = read("components/standalone-universal-workspace.tsx")
 const conversation = read("components/taskdesk-conversation.tsx")
@@ -60,17 +55,20 @@ test("native Session composer remains stable and readable when the phone keyboar
 })
 
 test("native Session transcript typography is scoped to the Session observer", () => {
-  assert.match(workbench, /\.hr-native-session-observer \.uw-markdown \{[\s\S]*?font-size: 14px !important/)
-  assert.match(workbench, /\.hr-native-session-observer \.uw-message \{[\s\S]*?grid-template-columns: 28px minmax\(0, 1fr\) !important/)
+  // Message and Markdown sizes live in the conversation's own sheet, as tokens per screen class.
+  const chat = read("chat.css")
+  assert.match(chat, /\.tdw-work-thread-conversation \{\s*--chat-text-size: 14px;[^}]*--chat-avatar: 28px;/)
+  assert.match(chat, /@media \(max-width: 780px\), \(pointer: coarse\) and \(max-height: 640px\) \{\s*\.tdw-work-thread-conversation \{\s*--chat-text-size: 13\.5px;/)
+  assert.match(chat, /\.tdw-work-thread-conversation \.uw-message \{[^}]*grid-template-columns: var\(--chat-avatar\) minmax\(0, 1fr\);/)
   assert.match(workbench, /\.hr-native-session-observer \.uw-transcript \{[\s\S]*?padding: 10px 8px 14px !important/)
 })
 
 test("a detected harness reads consistently in the mobile machine list", () => {
-  assert.match(machineClient, /export function machineAgentStateLabel\(state: string\): string \{/)
-  assert.match(machineClient, /if \(state === "configured"\) return "Ready"/)
-  assert.match(machineClient, /if \(state === "available"\) return "Running"/)
-  assert.match(standalone, /import \{ discoverMachine, machineAgentStateLabel \} from "\.\.\/machineClient"/)
-  assert.match(standalone, /\{machineAgentStateLabel\(agent\.state\)\}/)
+  assert.match(machineClient, /export function machineAgentStateLabel\(state: string, t: Translator = createTranslator\("en"\)\): string \{/)
+  assert.match(machineClient, /if \(state === "configured"\) return t\("machine\.agentReady"\)/)
+  assert.match(machineClient, /if \(state === "available"\) return t\("machine\.agentRunning"\)/)
+  assert.match(standalone, /import \{ discoverMachine, listMachineProjects, machineAgentStateLabel \} from "\.\.\/machineClient"/)
+  assert.match(standalone, /\{machineAgentStateLabel\(agent\.state, t\)\}/)
   assert.match(standalone, /<i className=\{agent\.state\} aria-hidden="true" \/>/)
 })
 

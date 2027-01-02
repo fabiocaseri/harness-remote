@@ -1,30 +1,25 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { ATTACHMENT_MAX_COUNT, fileToAttachment, type AttachmentPart } from "../attachments"
+import type { QueuedPromptEntry } from "../mid-turn-policy"
 import type { CommandInfo, MessageEnvelope } from "../types"
 import { AlertIcon, ChatIcon, CloseIcon, JumpToBottomIcon, JumpToTopIcon, LoadingIcon, PaperclipIcon, StopCircleIcon } from "../Icons"
 import "../taskdesk-conversation.css"
-import "../taskdesk-conversation-fixes.css"
 import "../taskdesk-history-loader.css"
 import { TaskDeskMessageContent } from "./taskdesk-message-content"
+import { useActivityPreferences } from "../activity-preferences"
+import { LiveRow, LiveTurnContext } from "./activity-timeline"
+import { harnessIconUrl } from "../harness-icons"
 
-const HARNESS_ICON_FILES: Record<string, string> = {
-  codex: "codex.svg",
-  claude: "claude.svg",
-  opencode: "opencode.svg",
-  omp: "omp.svg",
-  pi: "pi.svg"
-}
 
-function harnessIconUrl(backend: string | undefined): string | undefined {
-  if (!backend) return undefined
-  const file = HARNESS_ICON_FILES[backend.toLowerCase()]
-  return file ? `${import.meta.env.BASE_URL}harness-icons/${file}` : undefined
-}
 
 const NEAR_BOTTOM_PX = 96
 const COMPOSER_MAX_HEIGHT_PX = 180
 const JUMP_AFFORDANCE_MAX_THRESHOLD = 320
 const JUMP_AFFORDANCE_MIN_RANGE = 240
+// The conversation is client-only, but it is also rendered to static markup in the UI tests and can
+// be reached by a server-rendered shell. useLayoutEffect is the behaviour we need before paint; on
+// the server it has no layout to read, so fall back to the passive effect there.
+const useBrowserLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect
 
 type Props = {
   messages: MessageEnvelope[]
@@ -41,6 +36,7 @@ type Props = {
   commands?: CommandInfo[]
   attachments?: AttachmentPart[]
   attachmentsSupported?: boolean
+  composerAccessory?: ReactNode
   onAttachmentsChange?: (attachments: AttachmentPart[]) => void
   onAttachmentError?: (message: string) => void
   onSend: () => Promise<void> | void
@@ -48,9 +44,17 @@ type Props = {
   sendDisabled?: boolean
   /** Disable editing as well as Send while the owning Session is not safely writable yet. */
   composerDisabled?: boolean
+  /**
+   * Why the composer is waiting, shown as a status row above the field (for example while the model
+   * catalog loads). A disabled field alone looks the same as an idle one, so the wait has to be named.
+   */
+  composerBusyLabel?: string
   onStop?: () => Promise<void> | void
   stopping?: boolean
-  workingLabel?: string
+  /** The reply was just asked for and has not begun: its last line reads "Starting", not "Working". */
+  starting?: boolean
+  /** The running turn has stopped to ask the user something. */
+  attention?: boolean
   showWaitingIndicator?: boolean
   placeholder?: string
   emptyText?: string
@@ -59,11 +63,21 @@ type Props = {
   directory?: string
   footerHint?: string
   renderMessage?: (message: MessageEnvelope) => ReactNode
+  /** Prompts accepted behind the running turn, rendered as the queued strip above the composer. */
+  queuedPrompts?: QueuedPromptEntry[]
+  /** Withdraw one queued prompt; renders the × on its row. */
+  onCancelQueuedPrompt?: (id: string) => void
+  /**
+   * The harness takes further prompts while its turn runs (steered into it or queued behind it), so
+   * `sending`/`waiting` describe the running turn rather than gate the composer, and Send stays
+   * available next to Stop.
+   */
+  canSendWhileWaiting?: boolean
 }
 
 type TranscriptProps = Pick<Props,
   "messages" | "agentLabel" | "agentBackend" | "loading" | "waiting" | "ready" | "hasMore" |
-  "loadingOlder" | "onLoadOlder" | "sending" | "workingLabel" | "showWaitingIndicator" | "emptyText" |
+  "loadingOlder" | "onLoadOlder" | "sending" | "starting" | "attention" | "showWaitingIndicator" | "emptyText" |
   "transcriptError" | "renderMessage"
 >
 
@@ -78,6 +92,29 @@ function hasTouchFirstPointer(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches === true
 }
 
+/**
+ * Size the room kept under the latest turn: just enough that, followed to the bottom, the user's
+ * latest message sits at the top of the transcript and the reply fills the open space under it.
+ *
+ * The room shrinks by exactly what the reply adds, so while it fits on screen the scroll height and
+ * the view stay put and the text grows downwards. Once the reply is taller than the screen the room
+ * is gone and the tail follows down to the composer, using the whole height. A fixed room (half the
+ * screen) used to keep the newest line mid-screen for the whole turn and after it, leaving the
+ * bottom half empty and pushing the start of a finished reply off the top.
+ */
+function sizeLiveRoom(transcript: HTMLElement, spacer: HTMLElement) {
+  const prompt = Array.from(transcript.querySelectorAll<HTMLElement>(".uw-message-user")).pop()
+  if (!prompt) {
+    spacer.style.height = "0px"
+    return
+  }
+  const style = window.getComputedStyle(transcript)
+  const padding = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0)
+  const turnHeight = spacer.getBoundingClientRect().top - prompt.getBoundingClientRect().top
+  const room = Math.max(0, Math.round(transcript.clientHeight - padding - turnHeight))
+  spacer.style.height = `${room}px`
+}
+
 function jumpAffordancesFor(element: HTMLElement): JumpAffordances {
   const fromTop = Math.max(0, element.scrollTop)
   const fromBottom = Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight)
@@ -87,12 +124,13 @@ function jumpAffordancesFor(element: HTMLElement): JumpAffordances {
   return { top: fromTop > threshold, bottom: fromBottom > threshold }
 }
 
-const MessageBubble = memo(function MessageBubble({ message, agentLabel }: { message: MessageEnvelope; agentLabel: string }) {
+const MessageBubble = memo(function MessageBubble({ message, agentLabel, agentBackend }: { message: MessageEnvelope; agentLabel: string; agentBackend?: string }) {
   const isUser = message.info.role === "user"
+  const icon = !isUser ? harnessIconUrl(agentBackend) : undefined
   return (
     <article className={`uw-message ${isUser ? "uw-message-user" : "uw-message-agent"}`}>
       <div className={`uw-avatar ${isUser ? "uw-avatar-user" : "uw-avatar-agent"}`} aria-hidden="true">
-        {isUser ? "You" : agentLabel.slice(0, 2).toUpperCase()}
+        {isUser ? "You" : icon ? <img src={icon} alt="" /> : agentLabel.slice(0, 2).toUpperCase()}
       </div>
       <div className="uw-message-body">
         <header>
@@ -106,32 +144,20 @@ const MessageBubble = memo(function MessageBubble({ message, agentLabel }: { mes
 })
 
 /**
- * The reply, before it has any content.
- *
- * The wait used to be staged in its own containers: a "getting started" card appeared, was removed,
- * and an agent message of a different shape took its place - and then said the same thing a second
- * time in a status row underneath its own name. Two avatars, two names, one turn.
- *
- * There is one identity row per reply and the wait happens *in* it. The row is the agent's avatar
- * and the line beside it; while the turn is live that line reads "<agent> is getting started" and
- * then "<agent> is working", and when the turn ends it reads the agent's name. Content, reasoning
- * and tool cards fill in underneath the row that is already there. Nothing is added, removed or
- * duplicated as the turn progresses - one line changes what it says.
+ * The reply, before it has any content: the agent's name, and under it the same last line the reply
+ * keeps while it runs. Content then fills in between the two; nothing is swapped or renamed.
  */
-const ThinkingIndicator = memo(function ThinkingIndicator({ agentLabel, agentBackend, workingLabel }: { agentLabel: string; agentBackend?: string; workingLabel?: string }) {
+const PendingReply = memo(function PendingReply({ agentLabel, agentBackend, starting }: { agentLabel: string; agentBackend?: string; starting: boolean }) {
   const icon = harnessIconUrl(agentBackend)
+  const { reasoning } = useActivityPreferences()
   return (
     <article className="uw-message uw-message-agent uw-message-pending">
       <div className="uw-avatar uw-avatar-agent" aria-hidden="true">
         {icon ? <img src={icon} alt="" /> : agentLabel.slice(0, 2).toUpperCase()}
       </div>
       <div className="uw-message-body">
-        <header>
-          <strong className="uw-message-working" role="status" aria-live="polite">
-            {workingLabel || `${agentLabel} is working`}
-            <span className="bui-typing" aria-hidden="true"><i /><i /><i /></span>
-          </strong>
-        </header>
+        <header><strong>{agentLabel}</strong></header>
+        <LiveRow starting={starting} reasoning={reasoning} />
       </div>
     </article>
   )
@@ -147,7 +173,8 @@ function transcriptPropsEqual(previous: TranscriptProps, next: TranscriptProps):
     && previous.hasMore === next.hasMore
     && previous.loadingOlder === next.loadingOlder
     && previous.sending === next.sending
-    && previous.workingLabel === next.workingLabel
+    && previous.starting === next.starting
+    && previous.attention === next.attention
     && previous.showWaitingIndicator === next.showWaitingIndicator
     && previous.emptyText === next.emptyText
     && previous.transcriptError === next.transcriptError
@@ -171,7 +198,8 @@ const ConversationTranscript = memo(function ConversationTranscript({
   loadingOlder = false,
   onLoadOlder,
   sending = false,
-  workingLabel,
+  starting = false,
+  attention = false,
   showWaitingIndicator = true,
   emptyText = "This conversation has no messages yet.",
   transcriptError,
@@ -184,18 +212,102 @@ const ConversationTranscript = memo(function ConversationTranscript({
   const followFrameRef = useRef<number | undefined>(undefined)
   const scrollFrameRef = useRef<number | undefined>(undefined)
   const previousSendingRef = useRef(false)
+  const spacerRef = useRef<HTMLDivElement>(null)
+  // Once a turn has run in this transcript it keeps its live room, including after the turn ends:
+  // dropping the room at completion would yank the finished reply down against the composer.
+  const liveRoomRef = useRef(false)
+  const liveRef = useRef(false)
+  // The first ready render is the one moment the transcript must not be *seen* moving. Opening a
+  // Session used to paint it at its first turn and only then follow to the bottom, which turned a
+  // long history into a visible sweep past every message. Anchor during layout instead, before the
+  // ready transcript is painted, so the Session opens on its tail with all earlier turns still one
+  // scroll away.
+  const initialAnchorRef = useRef(false)
   const [jumpAffordances, setJumpAffordances] = useState<JumpAffordances>({ top: false, bottom: false })
   loadOlderRef.current = onLoadOlder
+  let turnStartedAt: number | undefined
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].info.role === "user") { turnStartedAt = messages[index].info.time.created || undefined; break }
+  }
 
   function refreshJumpAffordances(element: HTMLElement) {
     const next = jumpAffordancesFor(element)
     setJumpAffordances((current) => current.top === next.top && current.bottom === next.bottom ? current : next)
   }
 
+  function openLiveRoom(current: HTMLElement) {
+    liveRoomRef.current = true
+    if (spacerRef.current) sizeLiveRoom(current, spacerRef.current)
+  }
+
   useEffect(() => () => {
     if (followFrameRef.current !== undefined) window.cancelAnimationFrame(followFrameRef.current)
     if (scrollFrameRef.current !== undefined) window.cancelAnimationFrame(scrollFrameRef.current)
   }, [])
+
+  liveRef.current = sending || waiting
+
+  // A reply keeps growing after the frame that followed it: message content renders after the
+  // envelope arrives, and the transcript itself resizes with the window, the composer and a soft
+  // keyboard. Re-settle on those too, or the newest lines end up under the composer. Outside a live
+  // turn this only resizes the live room, so expanding an old tool card never moves the view.
+  useEffect(() => {
+    const transcript = transcriptRef.current
+    if (!transcript) return
+    let frame: number | undefined
+    const settle = () => {
+      if (frame !== undefined) return
+      frame = window.requestAnimationFrame(() => {
+        frame = undefined
+        if (preservingOlderRef.current) return
+        if (liveRoomRef.current && spacerRef.current) sizeLiveRoom(transcript, spacerRef.current)
+        if (nearBottomRef.current && liveRef.current) transcript.scrollTop = transcript.scrollHeight
+        else if (!liveRoomRef.current) return
+        refreshJumpAffordances(transcript)
+      })
+    }
+    const resizes = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(settle)
+    resizes?.observe(transcript)
+    const mutations = typeof MutationObserver === "undefined" ? undefined : new MutationObserver(settle)
+    mutations?.observe(transcript, { childList: true, subtree: true, characterData: true })
+    return () => {
+      resizes?.disconnect()
+      mutations?.disconnect()
+      if (frame !== undefined) window.cancelAnimationFrame(frame)
+    }
+  }, [])
+
+  // Anchor the first ready transcript before the browser paints it. The effect is a layout effect
+  // rather than the rAF follow below on purpose: waiting for an animation frame lets the browser
+  // paint the transcript at its first message, which is exactly the flash this removes. Once the
+  // anchor has run, later message updates keep using the normal (cheap) follow path.
+  useBrowserLayoutEffect(() => {
+    const transcript = transcriptRef.current
+    if (!transcript || loading || !ready) {
+      initialAnchorRef.current = false
+      return
+    }
+    if (initialAnchorRef.current) return
+    initialAnchorRef.current = true
+    nearBottomRef.current = true
+    // A Session that is already working opens with its live room as well, so the first paint is
+    // the same composition (the prompt on top, the reply filling the room under it) it keeps while
+    // the turn streams.
+    if (sending || waiting) openLiveRoom(transcript)
+    else if (liveRoomRef.current && spacerRef.current) sizeLiveRoom(transcript, spacerRef.current)
+    transcript.scrollTop = transcript.scrollHeight
+    refreshJumpAffordances(transcript)
+  }, [loading, ready, messages, sending, waiting])
+
+  // A live turn - just sent, or already working when the Session opened - lifts its prompt to the top of
+  // the transcript, with room below for the reply. Declared before the follow effect so the
+  // room exists when that effect pins the tail. Opening the room adds space below the content and
+  // moves nothing by itself.
+  useEffect(() => {
+    const transcript = transcriptRef.current
+    if (!transcript || loading || !ready || liveRoomRef.current || !(sending || waiting)) return
+    openLiveRoom(transcript)
+  }, [loading, ready, sending, waiting])
 
   useEffect(() => {
     const transcript = transcriptRef.current
@@ -291,7 +403,21 @@ const ConversationTranscript = memo(function ConversationTranscript({
     current.scrollTo({ top: current.scrollHeight, behavior: "smooth" })
   }
 
+  const messagesRef = useRef(messages)
+  messagesRef.current = messages
+  const liveTurn = useMemo(() => ({
+    since: turnStartedAt,
+    attention,
+    promptSentAt(messageID: string) {
+      const all = messagesRef.current
+      let index = all.findIndex((message) => message.info.id === messageID)
+      while (index >= 0 && all[index].info.role !== "user") index -= 1
+      return index >= 0 ? all[index].info.time.created || undefined : undefined
+    }
+  }), [turnStartedAt, attention])
+
   return (
+    <LiveTurnContext.Provider value={liveTurn}>
     <div className="uw-transcript-shell">
       <div
         className="uw-transcript"
@@ -342,11 +468,14 @@ const ConversationTranscript = memo(function ConversationTranscript({
             ) : renderMessage
               ? messages.map((message) => renderMessage(message))
               : messages.map((message) => (
-                  <MessageBubble key={message.info.id} message={message} agentLabel={agentLabel} />
+                  <MessageBubble key={message.info.id} message={message} agentLabel={agentLabel} agentBackend={agentBackend} />
                 ))}
           </>
         )}
-        {sending || (waiting && showWaitingIndicator) ? <ThinkingIndicator agentLabel={agentLabel} agentBackend={agentBackend} workingLabel={workingLabel} /> : null}
+        {/* Loading history is a read, not a new reply. Wait for the transcript before deciding
+            whether the live turn needs a placeholder or already has its own assistant bubble. */}
+        {!loading && ready && (sending || (waiting && showWaitingIndicator)) ? <PendingReply agentLabel={agentLabel} agentBackend={agentBackend} starting={starting} /> : null}
+        <div className="uw-transcript-reply-room" ref={spacerRef} aria-hidden="true" />
       </div>
 
       {jumpAffordances.top || jumpAffordances.bottom ? (
@@ -364,6 +493,7 @@ const ConversationTranscript = memo(function ConversationTranscript({
         </div>
       ) : null}
     </div>
+    </LiveTurnContext.Provider>
   )
 }, transcriptPropsEqual)
 
@@ -387,21 +517,27 @@ export function TaskDeskConversation({
   commands = [],
   attachments = [],
   attachmentsSupported = false,
+  composerAccessory,
   onAttachmentsChange,
   onAttachmentError,
   onSend,
   sending = false,
   sendDisabled = false,
   composerDisabled = false,
+  composerBusyLabel,
   onStop,
   stopping = false,
-  workingLabel,
+  starting = false,
+  attention = false,
   showWaitingIndicator = true,
   placeholder,
   emptyText = "This conversation has no messages yet.",
   transcriptError,
   directory,
   footerHint,
+  queuedPrompts = [],
+  onCancelQueuedPrompt,
+  canSendWhileWaiting = false,
   renderMessage
 }: Props) {
   const composerRef = useRef<HTMLTextAreaElement>(null)
@@ -418,9 +554,19 @@ export function TaskDeskConversation({
       .filter((command) => command.name.toLowerCase().includes(query) || (command.description || "").toLowerCase().includes(query))
       .slice(0, 8)
   }, [commands, commandMenuOpen, commandToken])
-  const canSend = Boolean(draft.trim() && !sending && !waiting && !sendDisabled && !composerDisabled && ready)
+  // A consumer that never allows mid-turn prompts keeps the old gate: nothing is sent while a turn is
+  // waiting or its reply is being prepared. One whose harness steers or queues opts in explicitly.
+  const midTurnSend = canSendWhileWaiting && (waiting || sending)
+  const canSend = Boolean(
+    draft.trim()
+    && (midTurnSend || (!sending && !waiting))
+    && !sendDisabled
+    && !composerDisabled
+    && ready
+  )
   // A phone has no Ctrl or Cmd key, so telling a touch user to press Ctrl/Cmd+Enter named the one
   // way to send that they do not have. Enter inserts a newline there; the Send button is the action.
+  const composerBusy = Boolean(composerBusyLabel)
   const hint = footerHint ?? (touchFirst ? "Enter adds a line. Tap Send to send." : "Enter to send · Shift+Enter for a newline")
 
   useEffect(() => {
@@ -490,14 +636,41 @@ export function TaskDeskConversation({
         loadingOlder={loadingOlder}
         onLoadOlder={onLoadOlder}
         sending={sending}
-        workingLabel={workingLabel}
+        starting={starting}
+        attention={attention}
         showWaitingIndicator={showWaitingIndicator}
         emptyText={emptyText}
         transcriptError={transcriptError}
         renderMessage={renderMessage}
       />
 
-      <div className="uw-composer-shell">
+      <div className={`uw-composer-shell${composerBusy ? " busy" : ""}`} aria-busy={composerBusy || undefined}>
+        {queuedPrompts.length ? (
+          <div className="uw-queued-prompts" aria-label="Prompts waiting behind the running turn">
+            {queuedPrompts.map((entry) => (
+              <span className="uw-queued-prompt" key={entry.id}>
+                <span className="uw-queued-prompt-badge">Queued</span>
+                {entry.text ? <span className="uw-queued-prompt-text">{entry.text}</span> : null}
+                {entry.attachmentCount ? (
+                  <span className="uw-queued-prompt-count">
+                    {entry.attachmentCount} image{entry.attachmentCount === 1 ? "" : "s"}
+                  </span>
+                ) : null}
+                {onCancelQueuedPrompt ? (
+                  <button
+                    type="button"
+                    className="uw-queued-prompt-cancel"
+                    onClick={() => onCancelQueuedPrompt(entry.id)}
+                    aria-label={`Remove queued prompt: ${entry.text || "attachments"}`}
+                    title="Remove from queue"
+                  >
+                    <CloseIcon size={13} />
+                  </button>
+                ) : null}
+              </span>
+            ))}
+          </div>
+        ) : null}
         {attachments.length ? (
           <div className="uw-composer-attachments" aria-label="Attached images">
             {attachments.map((attachment, index) => (
@@ -537,17 +710,24 @@ export function TaskDeskConversation({
             ))}
           </div>
         ) : null}
+        {composerBusy ? (
+          <div className="uw-composer-busy" id="uw-composer-busy" role="status" aria-live="polite">
+            <LoadingIcon size={14} />
+            <span>{composerBusyLabel}</span>
+          </div>
+        ) : null}
         <textarea
           ref={composerRef}
           value={draft}
           onChange={(event) => onDraftChange(event.target.value)}
           onKeyDown={onComposerKeyDown}
-          placeholder={waiting ? `${agentLabel} is working…` : placeholder || `Continue with ${agentLabel}…`}
+          placeholder={placeholder || `Continue with ${agentLabel}…`}
           rows={3}
           enterKeyHint={touchFirst ? "enter" : "send"}
           disabled={!ready || composerDisabled}
+          aria-disabled={!ready || composerDisabled || undefined}
           aria-label={`Message ${agentLabel}`}
-          aria-describedby="uw-composer-hint"
+          aria-describedby={composerBusy ? "uw-composer-busy" : "uw-composer-hint"}
         />
         <div className="uw-composer-footer">
           <span className="uw-composer-directory">{directory || ""}</span>
@@ -585,7 +765,22 @@ export function TaskDeskConversation({
                 </button>
               </>
             ) : null}
-            <small id="uw-composer-hint">{hint}</small>
+            {composerAccessory}
+            {/* While the composer is busy its status row above the field already says why. */}
+            {composerBusy ? null : <small id="uw-composer-hint">{hint}</small>}
+            {waiting && onStop && midTurnSend && draft.trim() ? (
+              // Stop alone left no way to deliver the message typed while the agent works - and no
+              // way at all on a phone, where Enter only adds a line.
+              <button
+                type="button"
+                className="uw-button uw-button-primary"
+                disabled={!canSend}
+                onClick={() => void onSend()}
+                aria-label="Send"
+              >
+                ↑<span className="uw-button-label">Send</span>
+              </button>
+            ) : null}
             {waiting && onStop ? (
               <button
                 type="button"
@@ -603,10 +798,10 @@ export function TaskDeskConversation({
                 className="uw-button uw-button-primary"
                 disabled={!canSend}
                 onClick={() => void onSend()}
-                aria-label={sending ? "Sending" : "Send"}
+                aria-label={sending && !midTurnSend ? "Sending" : "Send"}
               >
-                {sending ? <LoadingIcon size={15} /> : "↑"}
-                <span className="uw-button-label">{sending ? "Sending" : "Send"}</span>
+                {sending && !midTurnSend ? <LoadingIcon size={15} /> : "↑"}
+                <span className="uw-button-label">{sending && !midTurnSend ? "Sending" : "Send"}</span>
               </button>
             )}
           </div>

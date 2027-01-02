@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { api } from "../api"
+import { isMachineTransportFailure } from "../machine-request-error"
 import type { ConversationController } from "../conversation-controller"
 import type { NativeSessionSurfaceTarget } from "../native-session-discovery"
 import { canCreateNativeSession } from "../native-session-create"
@@ -28,6 +29,7 @@ import {
 import type { AgentModelScope } from "../taskClient"
 import type { CommandInfo, MachineAgentHost, MessageEnvelope } from "../types"
 import { LoadingIcon } from "../Icons"
+import { useTranslator } from "../useTranslator"
 import { CrossMachineContinuePanel } from "./cross-machine-continue-panel"
 import { NativeSessionLineagePanel } from "./native-session-lineage-panel"
 import { NativeSessionOutcomePanel } from "./native-session-outcome-panel"
@@ -44,6 +46,8 @@ type Props = {
   interactionEnabled?: boolean
   /** A Session-scoped request discovered a transport outage before the machine poll did. */
   onConnectionIssue?: () => void
+  /** Bumped whenever the user explicitly opens this Session surface; retires the "getting started" label. */
+  surfaceViewRevision?: number
 }
 export type NativeSessionVisualState = "working" | "attention" | "stopped" | "ready"
 
@@ -137,6 +141,20 @@ function latestOpenCodeTurnHasDurableCompletion(messages: MessageEnvelope[]): bo
  */
 const NATIVE_SESSION_MODEL_SCOPE: AgentModelScope = {}
 
+// The same breakpoint the stylesheets use for the phone layout, where every row keeps its own line.
+const COMPACT_LAYOUT_QUERY = "(max-width: 780px), (pointer: coarse) and (min-width: 600px) and (max-height: 640px)"
+
+function subscribeCompactLayout(onChange: () => void): () => void {
+  if (typeof window === "undefined" || !window.matchMedia) return () => {}
+  const media = window.matchMedia(COMPACT_LAYOUT_QUERY)
+  media.addEventListener("change", onChange)
+  return () => media.removeEventListener("change", onChange)
+}
+
+function compactLayoutMatches(): boolean {
+  return typeof window !== "undefined" && window.matchMedia?.(COMPACT_LAYOUT_QUERY).matches === true
+}
+
 function targetForInitialRuntime(target: NativeSessionSurfaceTarget): NativeSessionSurfaceTarget {
   // OpenCode's Session list model is provider/default metadata rather than reliable per-turn truth,
   // and Codex's list can likewise expose the adapter default while the rollout carries the model
@@ -163,18 +181,23 @@ export function NativeSessionObserver({
   onSessionRefresh,
   onStateChange,
   interactionEnabled = true,
-  onConnectionIssue
+  onConnectionIssue,
+  surfaceViewRevision = 0
 }: Props) {
+  const t = useTranslator()
   const [conversation, setConversation] = useState<ConversationRuntime | null>(null)
   const [controller, setController] = useState<ConversationController | null>(null)
   const [transcriptRefreshToken, setTranscriptRefreshToken] = useState(0)
   const [attachmentsSupported, setAttachmentsSupported] = useState(false)
+  // Like attachments, read from this harness's /v1/capabilities: the mode picker needs the bridge's
+  // /session/:id/mode route, which an older daemon does not have.
+  const [sessionModesSupported, setSessionModesSupported] = useState(false)
   const [commands, setCommands] = useState<CommandInfo[]>([])
-  const conversationRef = useRef<ConversationRuntime | null>(null)
   const durableLifecycleRef = useRef<{ targetKey: string; status: string } | null>(null)
-  const attentionRef = useRef(false)
+  const [attention, setAttention] = useState(false)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
+  const compactLayout = useSyncExternalStore(subscribeCompactLayout, compactLayoutMatches, () => false)
 
   const lifecycleRevision = useSyncExternalStore(
     subscribeSessionIndexInvalidation,
@@ -197,15 +220,11 @@ export function NativeSessionObserver({
   )
 
   const handleConversationUpdate = useCallback((next: ConversationRuntime) => {
-    conversationRef.current = next
     setConversation(next)
-    onStateChangeRef.current?.(visualState(next, attentionRef.current))
   }, [])
 
   const handleAttentionChange = useCallback((attention: boolean) => {
-    attentionRef.current = attention
-    const current = conversationRef.current
-    if (current) onStateChangeRef.current?.(visualState(current, attention))
+    setAttention(attention)
   }, [])
 
   const handleTranscriptRefresh = useCallback(() => {
@@ -213,8 +232,10 @@ export function NativeSessionObserver({
   }, [])
 
   useEffect(() => {
-    if (presentedConversation) onStateChangeRef.current?.(visualState(presentedConversation, attentionRef.current))
-  }, [presentedConversation])
+    // Publish the same lifecycle-aware state that the conversation renders. Raw controller updates
+    // can still be idle while a newer streamed busy/retry edge is keeping this Session working.
+    if (presentedConversation) onStateChangeRef.current?.(visualState(presentedConversation, attention))
+  }, [presentedConversation, attention])
 
   useEffect(() => {
     if (!conversation) return
@@ -252,7 +273,7 @@ export function NativeSessionObserver({
         }
       })
       .catch((reason) => {
-        if (!disposed && /cannot reach|timed out|network|connection/i.test(reason instanceof Error ? reason.message : String(reason))) {
+        if (!disposed && isMachineTransportFailure(reason)) {
           onConnectionIssue?.()
         }
       })
@@ -276,11 +297,13 @@ export function NativeSessionObserver({
     if (!interactionEnabled) return
     let disposed = false
     setAttachmentsSupported(false)
+    setSessionModesSupported(false)
     setCommands([])
     void api.capabilities(target.config)
       .then(async (capabilities) => {
         if (disposed) return
         setAttachmentsSupported(capabilities.attachments === true)
+        setSessionModesSupported(capabilities.sessionModes === true)
         if (target.commandsSupported === true || capabilities.commands === true) {
           try {
             const available = await api.listCommands(target.config, target.sessionID)
@@ -293,6 +316,7 @@ export function NativeSessionObserver({
       .catch(() => {
         if (!disposed) {
           setAttachmentsSupported(false)
+          setSessionModesSupported(false)
           setCommands([])
         }
       })
@@ -312,9 +336,10 @@ export function NativeSessionObserver({
       abort: target.canStop,
       models: target.modelsSupported,
       attachments: attachmentsSupported,
-      commands: commands.length > 0
+      commands: commands.length > 0,
+      sessionModes: sessionModesSupported
     }
-  }), [target.agentID, target.agentLabel, target.backend, target.transport, target.canStop, target.modelsSupported, attachmentsSupported, commands.length])
+  }), [target.agentID, target.agentLabel, target.backend, target.transport, target.canStop, target.modelsSupported, attachmentsSupported, sessionModesSupported, commands.length])
 
   const routableRoutes = useMemo<NativeSessionRouteMachine[]>(() => routes.flatMap((machine) => {
     const available = machine.agents.filter((candidate) => canCreateNativeSession(candidate))
@@ -366,9 +391,8 @@ export function NativeSessionObserver({
 
     setConversation(null)
     setController(null)
-    conversationRef.current = null
     durableLifecycleRef.current = null
-    attentionRef.current = false
+    setAttention(false)
 
     // Mount the mature controller on the Session itself, before any model enrichment. Gating the
     // whole transcript on a network read left this surface stuck on "Loading Session into the v3
@@ -395,7 +419,7 @@ export function NativeSessionObserver({
         applyDiscoveredNativeSessionModel(initialTarget, resolved.model)
       })
       .catch((reason) => {
-        if (!disposed && /cannot reach|timed out|network|connection/i.test(reason instanceof Error ? reason.message : String(reason))) {
+        if (!disposed && isMachineTransportFailure(reason)) {
           onConnectionIssue?.()
         }
       })
@@ -406,6 +430,19 @@ export function NativeSessionObserver({
     return <div className="tdw-detail-loading"><LoadingIcon size={20} /> Loading Session into the v3 controller...</div>
   }
 
+  // On a wide pane the outcome is a chip in the harness/model row, with its detail as a popover, so
+  // it stops costing the transcript a full row. A phone keeps it as its own collapsible row.
+  const outcomePanel = (
+    <NativeSessionOutcomePanel
+      target={target}
+      conversation={presentedConversation}
+      working={nativeSessionIsWorking(presentedConversation.status)}
+      interactionEnabled={interactionEnabled}
+      onConnectionIssue={onConnectionIssue}
+      compact={!compactLayout}
+    />
+  )
+
   return (
     <div className="hr-native-session-observer writable">
       <NativeSessionLineagePanel
@@ -415,13 +452,7 @@ export function NativeSessionObserver({
         onConnectionIssue={onConnectionIssue}
       />
 
-      <NativeSessionOutcomePanel
-        target={target}
-        conversation={presentedConversation}
-        working={nativeSessionIsWorking(presentedConversation.status)}
-        interactionEnabled={interactionEnabled}
-        onConnectionIssue={onConnectionIssue}
-      />
+      {compactLayout ? outcomePanel : null}
 
       {onOpenSession && crossMachineRoutes.length ? (
         <CrossMachineContinuePanel
@@ -440,6 +471,18 @@ export function NativeSessionObserver({
         </div>
       ) : null}
 
+      {presentedConversation.backgroundWork ? (
+        <div className="tdw-connection-notice hr-listening-notice" role="status" aria-live="polite">
+          {t("sf.noticeListening", { count: presentedConversation.backgroundWork })}
+        </div>
+      ) : null}
+
+      {presentedConversation.quietSince && nativeSessionIsWorking(presentedConversation.status) ? (
+        <div className="tdw-connection-notice" role="alert">
+          {t("sf.noticeQuiet", { minutes: Math.max(1, Math.floor((Date.now() - presentedConversation.quietSince) / 60_000)) })}
+        </div>
+      ) : null}
+
       <WorkThreadConversation
         key={target.key}
         conversation={presentedConversation}
@@ -449,11 +492,13 @@ export function NativeSessionObserver({
         deferModelFallback
         controller={controller}
         transcriptRefreshToken={transcriptRefreshToken}
+        surfaceViewRevision={surfaceViewRevision}
         onConversationUpdate={handleConversationUpdate}
         onAttentionChange={handleAttentionChange}
         commands={commands}
         interactionEnabled={interactionEnabled}
         onConnectionIssue={onConnectionIssue}
+        toolbarAccessory={compactLayout ? undefined : outcomePanel}
         routing={onOpenSession && sameMachineRoutes.length ? {
           currentMachineID: target.machineID,
           machines: sameMachineRoutes,

@@ -5,8 +5,8 @@ export type ConversationPartGroup =
   | { kind: "activity"; parts: MessagePart[]; status: "running" | "completed" | "error" }
 
 export type ConversationGroupingOptions = {
-  forceActivity?: boolean
-  forceRunning?: boolean
+  /** The turn is still running: its Activity is running whatever its parts say. */
+  live?: boolean
 }
 
 export function isConversationActivityPart(part: MessagePart): boolean {
@@ -35,10 +35,12 @@ function activityStatus(parts: MessagePart[], forceRunning = false): "running" |
 /**
  * Preserve native wire order while keeping the visible conversation turn-based.
  *
- * Once a turn is complete, every text fragment before the final reasoning/tool part is working
- * narration and stays inside Activity; only terminal text is normal assistant dialogue. While the
- * Run is still active, all assistant output is Activity because no text chunk can safely be called
- * the final answer yet. That prevents streamed narration from jumping in and out of normal chat.
+ * Every text fragment before the turn's last reasoning/tool part is working narration and stays
+ * inside Activity; only the text after it is normal assistant dialogue. The rule is the same while
+ * the turn runs and once it has finished, so nothing is moved when it ends: the answer streams in
+ * the body, where it will stay. If the agent goes back to work after writing, that text becomes
+ * narration, and it does so in place - it sat directly under the Activity section and becomes that
+ * section's newest note.
  */
 export function groupConversationParts(parts: MessagePart[], options: ConversationGroupingOptions = {}): ConversationPartGroup[] {
   const groups: ConversationPartGroup[] = []
@@ -47,32 +49,30 @@ export function groupConversationParts(parts: MessagePart[], options: Conversati
 
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
+    const finalText = part.type === "text" && part.final === true
     const workingText = part.type === "text" && lastActivity >= 0 && index < lastActivity
-    const kind = options.forceActivity || isConversationActivityPart(part) || workingText ? "activity" : "content"
+    // A notice is about the work, so it sits with it. It never makes the text before it narration: a
+    // hook that reports after the answer must not fold the answer away.
+    if (part.type === "notice") {
+      const activity = [...groups].reverse().find((group) => group.kind === "activity")
+      if (activity) {
+        activity.parts.push(part)
+        continue
+      }
+    }
+    const workingNotice = part.type === "notice" && index < lastActivity
+    const kind = !finalText && (isConversationActivityPart(part) || workingText || workingNotice) ? "activity" : "content"
     const previous = groups[groups.length - 1]
 
     if (previous?.kind === kind) {
       previous.parts.push(part)
-      if (previous.kind === "activity") previous.status = activityStatus(previous.parts, options.forceRunning)
+      if (previous.kind === "activity") previous.status = activityStatus(previous.parts, options.live)
       continue
     }
 
-    if (kind === "activity") groups.push({ kind, parts: [part], status: activityStatus([part], options.forceRunning) })
+    if (kind === "activity") groups.push({ kind, parts: [part], status: activityStatus([part], options.live) })
     else groups.push({ kind, parts: [part] })
   }
 
   return groups
-}
-
-export function activityLabel(group: Extract<ConversationPartGroup, { kind: "activity" }>): string {
-  const toolCount = group.parts.filter((part) => part.type === "tool").length
-  const hasReasoning = group.parts.some((part) => part.type === "reasoning")
-  const hasWorkingNotes = group.parts.some((part) => part.type === "text")
-  const detail = [
-    toolCount ? `${toolCount} tool${toolCount === 1 ? "" : "s"}` : "",
-    hasReasoning ? "reasoning" : "",
-    hasWorkingNotes ? "working notes" : ""
-  ].filter(Boolean).join(" · ")
-
-  return detail ? `Activity · ${detail}` : "Activity"
 }

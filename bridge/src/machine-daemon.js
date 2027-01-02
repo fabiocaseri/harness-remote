@@ -1,10 +1,12 @@
+import { realpath } from "node:fs/promises"
+import path from "node:path"
 import { createAgentRoutingServer } from "./agent-router.js"
 import { createAgentModelServer } from "./agent-model-server.js"
 import { createCrossMachineHandoffServer } from "./cross-machine-handoff-server.js"
 import { createCrossMachineTargetRuntime } from "./cross-machine-target-runtime.js"
 import { MachineRegistry, trackAgentHostLifecycle } from "./machine-registry.js"
 import { trackManagedHostLifecycle } from "./opencode-host.js"
-import { discoverProjects } from "./project-catalog.js"
+import { discoverProjects, insideRoot } from "./project-catalog.js"
 import { createBridgeServer } from "./server.js"
 import { createSessionClaimServer } from "./session-claim-server.js"
 import { SessionLinkStore } from "./session-link-store.js"
@@ -63,6 +65,11 @@ function acpModelVariant(model) {
  * 90s budget, which is what made a Session look wedged after a model change.
  */
 const PROMPT_MODEL_RESOLVE_BUDGET_MS = 8_000
+
+// Internal OpenCode calls are quick control-plane requests (queue a prompt, abort, list, create),
+// never model turns. Bound them like the router proxy so a harness that accepts a connection but
+// never answers cannot leave the operation ledger pending forever.
+const INTERNAL_FETCH_TIMEOUT_MS = 30_000
 
 /**
  * A native Session that the harness can still serve must not be made unusable, or unusably slow, by
@@ -177,11 +184,13 @@ export class MachineDaemon {
   }
 
   close() {
+    const closing = []
     for (const entry of this.hosts.values()) {
-      entry.modelCatalog?.close?.()
-      if (entry.kind === "acp") entry.host.close?.()
-      else entry.host.stop?.("SIGTERM")
+      closing.push(entry.modelCatalog?.close?.())
+      if (entry.kind === "acp") closing.push(entry.host.close?.())
+      else closing.push(entry.host.stop?.("SIGTERM"))
     }
+    return Promise.allSettled(closing)
   }
 }
 
@@ -206,7 +215,8 @@ export function createMachineDaemonServer({
   taskRunController,
   workThreadController,
   sessionOperationLedger,
-  sessionLinkStore
+  sessionLinkStore,
+  internalFetchTimeoutMs = INTERNAL_FETCH_TIMEOUT_MS
 }) {
   const bridgeServer = createServer({ config, acp: primaryAcp, machineRegistry: daemon.registry, serviceOptions })
   const scopedAcpServers = new Map()
@@ -252,7 +262,8 @@ export function createMachineDaemonServer({
     daemon,
     machineID,
     acpService,
-    sessionLinkStore: links
+    sessionLinkStore: links,
+    internalFetchTimeoutMs
   })
   const claimedAgents = new Set()
   const claimSession = async (agentID, sessionID) => {
@@ -290,8 +301,10 @@ export function createMachineDaemonServer({
       // place that already loads configOptions, orders the model before its variant, and defers both
       // to dequeue when a turn is still running. Setting them here directly reordered the model
       // after the variant and mutated a live turn's configuration.
-      await service.prompt(sessionID, text, modelWireName(resolvedModel), acpPromptAttachments(attachments), acpModelVariant(resolvedModel))
-      return
+      // The disposition (started, queued or steered) travels back in the mutation result, so the app
+      // shows a queued prompt as waiting from the daemon's word rather than guessing from timing.
+      const outcome = await service.prompt(sessionID, text, modelWireName(resolvedModel), acpPromptAttachments(attachments), acpModelVariant(resolvedModel))
+      return outcome?.disposition ? { disposition: outcome.disposition, messageID: outcome.messageID } : undefined
     }
 
     const host = entry.host
@@ -322,7 +335,8 @@ export function createMachineDaemonServer({
           ],
           model: resolvedModel ? { providerID: resolvedModel.providerID, modelID: resolvedModel.modelID } : undefined,
           variant: resolvedModel?.variant || undefined
-        })
+        }),
+        signal: AbortSignal.timeout(internalFetchTimeoutMs)
       })
     } catch {
       throw daemonError("session_prompt_uncertain", `OpenCode prompt delivery for Session ${sessionID} is uncertain`, { ambiguous: true })
@@ -345,8 +359,8 @@ export function createMachineDaemonServer({
     if (entry.kind === "acp") {
       const service = acpService(agentID)
       if (!service) throw daemonError("session_unavailable", `Agent ${agentID} cannot load native Sessions`)
-      await service.prompt(sessionID, text, modelWireName(resolvedModel), [], acpModelVariant(resolvedModel))
-      return
+      const outcome = await service.prompt(sessionID, text, modelWireName(resolvedModel), [], acpModelVariant(resolvedModel))
+      return outcome?.disposition ? { disposition: outcome.disposition, messageID: outcome.messageID } : undefined
     }
 
     const host = entry.host
@@ -362,6 +376,9 @@ export function createMachineDaemonServer({
     if (authorization) headers.Authorization = authorization
     let response
     try {
+      // No timeout here, unlike the prompt/stop control calls: OpenCode Legacy v1's
+      // /command awaits the command's whole model turn before responding, so a
+      // control-plane bound would falsely report long commands as uncertain.
       response = await fetch(url, {
         method: "POST",
         headers,
@@ -411,7 +428,7 @@ export function createMachineDaemonServer({
     if (authorization) headers.Authorization = authorization
     let response
     try {
-      response = await fetch(url, { method: "POST", headers, body: "{}" })
+      response = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(internalFetchTimeoutMs) })
     } catch {
       throw daemonError("session_stop_uncertain", `Stop delivery for Session ${sessionID} is uncertain`, { ambiguous: true })
     }
@@ -451,7 +468,7 @@ export function createMachineDaemonServer({
     if (authorization) headers.Authorization = authorization
     let response
     try {
-      response = await fetch(url, { method: "GET", headers })
+      response = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(internalFetchTimeoutMs) })
     } catch {
       throw daemonError("agent_unavailable", `Cannot list ${targetAgentID} Sessions for handoff recovery`)
     }
@@ -470,7 +487,10 @@ export function createMachineDaemonServer({
     return sessions
       .map((session) => ({
         id: session?.id || session?.sessionId,
-        directory: session?.directory || session?.cwd || directory
+        // A directory supplied in the query is only a filter, not evidence of where the
+        // harness says this Session lives. Handoff uses the reported directory as authority
+        // when allowing a Project outside --root.
+        directory: session?.directory || session?.cwd
       }))
       .filter((session) => session.id && (!directory || session.directory === directory))
   }
@@ -511,6 +531,29 @@ export function createMachineDaemonServer({
     return handoffResultForTarget(sourceAgentID, sourceSessionID, input.targetAgentID, input.directory, candidates[0].id)
   }
 
+  /**
+   * The `--root` boundary keeps the daemon from creating a Session in a caller-invented directory.
+   * A handoff does not invent one: it continues an existing Session in the Project that Session
+   * already lives in. When the source harness itself lists the source Session in that directory, the
+   * directory is as trustworthy as the Session, so a Session outside the configured roots can still
+   * be continued on another harness. Without this, the rail offers a Session that can be prompted
+   * but fails the moment the user continues it - with an error about a boundary they never set.
+   */
+  const assertHandoffDirectory = async (sourceAgentID, sourceSessionID, directory) => {
+    const resolved = await realpath(directory).catch(() => undefined)
+    if (resolved) {
+      for (const root of [...roots, path.join(stateDirectory, "worktrees")]) {
+        const resolvedRoot = await realpath(root).catch(() => undefined)
+        if (resolvedRoot && insideRoot(resolvedRoot, resolved)) return
+      }
+      // Only the source harness can prove the caller's directory belongs to this Session. A failed
+      // listing proves nothing, so it keeps the boundary error below.
+      const sourceSessions = await listHandoffSessions(sourceAgentID, directory).catch(() => [])
+      if (sourceSessions.some((session) => session.id === sourceSessionID)) return
+    }
+    throw daemonError("invalid_request", "Native Session handoff directory is outside the configured --root boundary")
+  }
+
   const handoffSession = async (
     sourceAgentID,
     sourceSessionID,
@@ -519,6 +562,10 @@ export function createMachineDaemonServer({
   ) => {
     const sourceEntry = daemon.hostEntry(sourceAgentID)
     if (!sourceEntry) throw daemonError("unknown_agent", `Unknown source agent: ${sourceAgentID}`)
+    // Handoff creates a new agent Session with this cwd, so it gets the same --root boundary as
+    // POST /session, plus this daemon's managed Task worktrees and the source Session's own
+    // Project. The caller's string stays the Session identity; only its resolved form is checked.
+    await assertHandoffDirectory(sourceAgentID, sourceSessionID, directory)
     const targetEntry = daemon.hostEntry(targetAgentID)
     if (!targetEntry) throw daemonError("unknown_agent", `Unknown target agent: ${targetAgentID}`)
     if (targetEntry.host?.capabilities?.sessions === false || daemon.registry.host(targetAgentID)?.capabilities?.sessions === false) {
@@ -566,7 +613,7 @@ export function createMachineDaemonServer({
       if (authorization) headers.Authorization = authorization
       let response
       try {
-        response = await fetch(url, { method: "POST", headers, body: "{}" })
+        response = await fetch(url, { method: "POST", headers, body: "{}", signal: AbortSignal.timeout(internalFetchTimeoutMs) })
       } catch {
         throw daemonError("handoff_uncertain", `Creating ${targetAgentID} Session is uncertain`, {
           ambiguous: true,

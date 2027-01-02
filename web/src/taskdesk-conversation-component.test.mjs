@@ -7,6 +7,7 @@ const controller = readFileSync(new URL("./components/work-thread-conversation.t
 const observer = readFileSync(new URL("./components/native-session-observer.tsx", import.meta.url), "utf8")
 const taskClient = readFileSync(new URL("./taskClient.ts", import.meta.url), "utf8")
 const liveRefresh = readFileSync(new URL("./taskdesk-session-live-refresh.ts", import.meta.url), "utf8")
+const workbenchStyles = readFileSync(new URL("./session-first-workbench.css", import.meta.url), "utf8")
 
 test("shared conversation owns transcript ordering and the composer", () => {
   assert.match(component, /messages\.map\(\(message\) =>/)
@@ -43,6 +44,20 @@ test("shared conversation owns paging and scroll preservation", () => {
   assert.match(component, /nearBottomRef/)
 })
 
+test("opening a Session anchors the transcript to its tail before the first paint", () => {
+  assert.match(component, /useBrowserLayoutEffect = typeof window === "undefined" \? useEffect : useLayoutEffect/)
+  assert.match(component, /useBrowserLayoutEffect\(\(\) => \{[\s\S]*?initialAnchorRef\.current\) return/)
+  assert.match(component, /transcript\.scrollTop = transcript\.scrollHeight/)
+  assert.match(component, /if \(sending \|\| waiting\) openLiveRoom\(transcript\)/)
+})
+
+test("following the tail is instant; only the jump buttons scroll smoothly", () => {
+  const baseRule = workbenchStyles.match(/(?:^|\n)\.uw-transcript\s*\{[^}]*\}/)?.[0] || ""
+  assert.match(baseRule, /scroll-behavior:\s*auto/)
+  assert.doesNotMatch(baseRule, /scroll-behavior:\s*smooth/)
+  assert.match(component, /scrollTo\(\{ top: current\.scrollHeight, behavior: "smooth" \}\)/)
+})
+
 test("a failed initial transcript read cannot masquerade as an empty conversation", () => {
   assert.match(controller, /const \[transcriptError, setTranscriptError\] = useState/)
   assert.match(controller, /catch \(reason\)[\s\S]*setTranscriptError\(firstFailure\)/)
@@ -68,12 +83,21 @@ test("an early empty assistant envelope stays behind the shared getting-started 
   assert.match(controller, /const replyTurnID = awaitingReplyTurnID \|\| conversation\.currentTurn\?\.id \|\| null/)
   assert.match(controller, /const presentedTimeline = useMemo/)
   assert.match(controller, /message\.info\.role === "assistant"[\s\S]*!assistantMessageHasSignal\(message\)/)
-  assert.match(controller, /const preparingReply = replyPending \|\| sending/)
-  assert.match(controller, /sending=\{preparingReply\}/)
+  assert.match(controller, /const preparingReply = replyPending\s*\|\| \(sending && !working && !replySettling\)/)
+  // A prompt steered into the running turn is not a new reply: it adds no pending bubble and never
+  // reads "getting started" (the turn carries on above it, and its next words land below it).
+  assert.match(controller, /sending=\{preparingReply && !steeredReply\}/)
+  assert.match(controller, /if \(midTurn\) \{\s*(\/\/[^\n]*\n\s*)*setSteeredReply\(true\)/)
+  assert.match(controller, /const freshSend = \(replyPending \|\| sending\) && sentInCurrentView && !steeredReply/,"the getting-started label needs a reply sent while the user was watching this view, not merely a live turn whose assistant envelope has not landed yet")
+  assert.match(controller, /starting=\{freshSend\}/, "only a fresh Send reads as starting; a Session already working when it was reopened reads as working")
+  assert.match(controller, /attention=\{hasAttention\}/)
+  assert.match(controller, /const \[sentInCurrentView, setSentInCurrentView\] = useState\(false\)/)
+  assert.match(controller, /setSending\(true\)[\s\S]*setSentInCurrentView\(true\)/)
+  assert.match(controller, /useEffect\(\(\) => \{\r?\n\s*setSentInCurrentView\(false\)\r?\n\s*\}, \[surfaceViewRevision\]\)/, "opening the Session surface again must retire the getting-started label")
   assert.doesNotMatch(controller.match(/useEffect\(\(\) => \{[\s\S]*?if \(!awaitingReplyTurnID\) return[\s\S]*?\}, \[awaitingReplyTurnID[\s\S]*?\]\)/)?.[0] || "", /conversation\.currentTurn\?\.id !== awaitingReplyTurnID/)
   assert.match(controller, /liveTurnID = \(working \|\| replySettling\)[\s\S]*currentTurnHasAssistantSignal/)
   assert.match(component, /className="uw-message uw-message-agent uw-message-pending"/)
-  assert.match(component, /className="bui-typing"/)
+  assert.match(component, /<LiveRow starting=\{starting\}/, "the pending reply already has the line the reply keeps")
 })
 
 
@@ -81,7 +105,10 @@ test("machine reconnect pauses mutations and resumes reconciliation in place", (
   assert.match(controller, /interactionEnabled = true/)
   assert.match(controller, /if \(!interactionEnabled\) \{[\s\S]*setModelsLoading\(false\)/)
   assert.match(controller, /sendInFlightRef\.current[\s\S]*\|\| !interactionEnabled[\s\S]*\|\| modelBootstrapBlocked/)
-  assert.match(controller, /sendDisabled=\{!interactionEnabled \|\| working/)
+  // Mid-turn prompts keep Send enabled while the turn runs (steering or backing the queue), so the
+  // disabled flag no longer contains `working`; reconnect and attention still block it unconditionally.
+  assert.match(controller, /sendDisabled=\{!interactionEnabled \|\| hasAttention/)
+  assert.doesNotMatch(controller, /sendDisabled=\{[^}]*\bworking\b/)
   assert.match(controller, /if \(!wasEnabled && interactionEnabled\) \{[\s\S]*void reconcile\(\)/)
   assert.match(controller, /onConnectionIssueRef\.current\?\.\(\)/)
 })
@@ -109,4 +136,26 @@ test("accepted native replies keep settling after an early idle edge", () => {
 
 test("selected ACP lifecycle edges always re-read the mounted transcript", () => {
   assert.match(liveRefresh, /event\.type === "session\.updated"[\s\S]*selectedEvent[\s\S]*throttle\("message", 120, onMessage\)[\s\S]*settleAfterLifecycle\(\)/)
+})
+
+test("a live turn lifts its prompt to the top and lets the reply fill the room, after a Send or on opening", () => {
+  assert.match(component, /function sizeLiveRoom\(transcript: HTMLElement, spacer: HTMLElement\)/)
+  // The room is what is left of the screen under the latest prompt, never a fixed fraction of it:
+  // a half-screen room kept the tail mid-screen and left the bottom half empty after the turn.
+  assert.doesNotMatch(component, /LIVE_TAIL_POSITION/)
+  assert.match(component, /querySelectorAll<HTMLElement>\("\.uw-message-user"\)\)\.pop\(\)/)
+  assert.match(component, /const turnHeight = spacer\.getBoundingClientRect\(\)\.top - prompt\.getBoundingClientRect\(\)\.top/)
+  assert.match(component, /Math\.max\(0, Math\.round\(transcript\.clientHeight - padding - turnHeight\)\)/)
+  assert.match(component, /className="uw-transcript-reply-room" ref=\{spacerRef\}/)
+  // Sending and an already-working Session both open the room; the user scrolling up still wins.
+  assert.match(component, /liveRoomRef\.current \|\| !\(sending \|\| waiting\)\) return\s+openLiveRoom\(transcript\)\s+\}, \[loading, ready, sending, waiting\]\)/)
+  assert.match(component, /if \(event\.deltaY < 0\) nearBottomRef\.current = false/)
+  assert.doesNotMatch(component, /sizeSendAnchor|pinnedRef/)
+})
+
+test("a wide Session pane shows the outcome as a toolbar chip, a phone keeps its own row", () => {
+  assert.match(controller, /toolbarAccessory\?: ReactNode/)
+  assert.match(controller, /\{toolbarAccessory\}\s+<ConversationStatePill/)
+  assert.match(observer, /\{compactLayout \? outcomePanel : null\}/)
+  assert.match(observer, /toolbarAccessory=\{compactLayout \? undefined : outcomePanel\}/)
 })

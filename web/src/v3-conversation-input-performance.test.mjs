@@ -24,15 +24,18 @@ test("a private-mode storage failure cannot break Session typing", () => {
   assert.match(persist, /\} catch \{/)
 })
 
-test("the working clock only ticks while a native turn is running", () => {
-  const hook = chat.match(/function useElapsedSeconds[\s\S]*?\n\}/)?.[0] || ""
-  assert.match(hook, /if \(!running\) \{/)
-  assert.match(hook, /window\.setInterval\(tick, 1_000\)/)
+test("the working clock only ticks while a turn is running", () => {
+  // The toolbar has no clock of its own; the live row does, and it is mounted only during a turn.
+  assert.doesNotMatch(chat, /setInterval\(tick/)
+  const activity = readFileSync(new URL("./components/activity-timeline.tsx", import.meta.url), "utf8")
+  assert.match(activity, /if \(!running \|\| !since\) return/)
+  assert.match(readFileSync(new URL("./components/taskdesk-message-content.tsx", import.meta.url), "utf8"), /\{liveAssistant \? <LiveRow/)
 })
 
 test("an empty model catalog is a resolved native Session state, not a dead disabled control", () => {
   assert.match(picker, /const empty = !loading && models\.length === 0/)
-  assert.match(picker, /empty\s*\n\s*\? "Harness default"/)
+  // Empty catalogs can retain a known native model; rendered fallback cases have behavioral
+  // coverage in model-picker-current-model.test.mjs.
   assert.match(picker, /Chosen by the coding agent/)
   assert.doesNotMatch(picker, /disabled=\{disabled \|\| loading \|\| models\.length === 0\}/)
   assert.match(observer, /deferModelFallback/)
